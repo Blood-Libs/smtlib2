@@ -1,0 +1,349 @@
+/// Zero-allocation AST visitors, structural statistics collectors, streaming
+/// validator, and HashDoS-safe symbol extractor for SMT-LIB 2.6 scripts.
+namespace smtlib2
+
+/// Aggregate structural metrics collected over an SMT-LIB 2.6 script or command.
+@derive(Eq, Hash, Show)
+pub struct ScriptStats {
+    pub commands: u64
+    pub asserts: u64
+    pub terms: u64
+    pub applications: u64
+    pub lets: u64
+    pub quantifiers: u64
+    pub matches: u64
+    pub attributes: u64
+    pub constants: u64
+    pub sorts: u64
+    pub sexprs: u64
+    pub max_term_depth: u32
+}
+
+/// Zero-initialized [[ScriptStats]].
+@inline(always)
+pub fn ScriptStats.empty() -> ScriptStats {
+    ScriptStats {
+        commands: 0u64,
+        asserts: 0u64,
+        terms: 0u64,
+        applications: 0u64,
+        lets: 0u64,
+        quantifiers: 0u64,
+        matches: 0u64,
+        attributes: 0u64,
+        constants: 0u64,
+        sorts: 0u64,
+        sexprs: 0u64,
+        max_term_depth: 0u32,
+    }
+}
+
+priv fn walk_sort_stats(arena: AstArena, sid: SortId, mut stats: ScriptStats) {
+    stats.sorts += 1u64
+    match arena.sorts[sid.idx.to_u64()] {
+        .Simple { .. } => (),
+        .Parameterized { params, .. } => {
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                walk_sort_stats(arena, arena.sort_lists[i], mut stats)
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn walk_sexpr_stats(arena: AstArena, sx_id: SExprId, mut stats: ScriptStats) {
+    stats.sexprs += 1u64
+    match arena.sexprs[sx_id.idx.to_u64()] {
+        .Constant(_) => stats.constants += 1u64,
+        .Symbol(_) | .Keyword(_) => (),
+        .List(items) => {
+            let i: u64 = items.start.to_u64()
+            let end: u64 = i + items.len.to_u64()
+            while i < end {
+                walk_sexpr_stats(arena, arena.sexpr_lists[i], mut stats)
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn walk_attr_value_stats(arena: AstArena, val: AttributeValue, mut stats: ScriptStats) {
+    match val {
+        .None | .Symbol(_) => (),
+        .Constant(_) => stats.constants += 1u64,
+        .SExprs(items) => {
+            let i: u64 = items.start.to_u64()
+            let end: u64 = i + items.len.to_u64()
+            while i < end {
+                walk_sexpr_stats(arena, arena.sexpr_lists[i], mut stats)
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn walk_qual_id_stats(arena: AstArena, qid: QualIdId, mut stats: ScriptStats) {
+    match arena.qual_ids[qid.idx.to_u64()] {
+        .Simple { .. } => (),
+        .Sorted { sort, .. } => walk_sort_stats(arena, sort, mut stats),
+    }
+}
+
+priv fn walk_term_stats(arena: AstArena, tid: TermId, depth: u32, mut stats: ScriptStats) {
+    stats.terms += 1u64
+    let next_depth: u32 = depth + 1u32
+    if next_depth > stats.max_term_depth {
+        stats.max_term_depth = next_depth
+    }
+    match arena.terms[tid.idx.to_u64()] {
+        .Constant(_) => stats.constants += 1u64,
+        .QualId(qid) => walk_qual_id_stats(arena, qid, mut stats),
+        .Application { qual_id, args } => {
+            stats.applications += 1u64
+            walk_qual_id_stats(arena, qual_id, mut stats)
+            let i: u64 = args.start.to_u64()
+            let end: u64 = i + args.len.to_u64()
+            while i < end {
+                walk_term_stats(arena, arena.term_lists[i], next_depth, mut stats)
+                i += 1u64
+            }
+        },
+        .Let { bindings, body } => {
+            stats.lets += 1u64
+            let i: u64 = bindings.start.to_u64()
+            let end: u64 = i + bindings.len.to_u64()
+            while i < end {
+                walk_term_stats(arena, arena.var_bindings[i].term, next_depth, mut stats)
+                i += 1u64
+            }
+            walk_term_stats(arena, body, next_depth, mut stats)
+        },
+        .Forall { vars, body } | .Exists { vars, body } => {
+            stats.quantifiers += 1u64
+            let i: u64 = vars.start.to_u64()
+            let end: u64 = i + vars.len.to_u64()
+            while i < end {
+                walk_sort_stats(arena, arena.sorted_vars[i].sort, mut stats)
+                i += 1u64
+            }
+            walk_term_stats(arena, body, next_depth, mut stats)
+        },
+        .Match { scrutinee, cases } => {
+            stats.matches += 1u64
+            walk_term_stats(arena, scrutinee, next_depth, mut stats)
+            let i: u64 = cases.start.to_u64()
+            let end: u64 = i + cases.len.to_u64()
+            while i < end {
+                walk_term_stats(arena, arena.match_cases[i].term, next_depth, mut stats)
+                i += 1u64
+            }
+        },
+        .Attributes { term, attrs } => {
+            stats.attributes += attrs.len.to_u64()
+            walk_term_stats(arena, term, next_depth, mut stats)
+            let i: u64 = attrs.start.to_u64()
+            let end: u64 = i + attrs.len.to_u64()
+            while i < end {
+                walk_attr_value_stats(arena, arena.attributes[i].value, mut stats)
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn walk_datatype_dec_stats(arena: AstArena, dec: DatatypeDec, mut stats: ScriptStats) {
+    let ci: u64 = dec.constructors.start.to_u64()
+    let cend: u64 = ci + dec.constructors.len.to_u64()
+    while ci < cend {
+        let ctor: ConstructorDec = arena.constructors[ci]
+        let si: u64 = ctor.selectors.start.to_u64()
+        let send: u64 = si + ctor.selectors.len.to_u64()
+        while si < send {
+            walk_sort_stats(arena, arena.selectors[si].sort, mut stats)
+            si += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+priv fn walk_function_dec_stats(arena: AstArena, sig: FunctionDec, mut stats: ScriptStats) {
+    let i: u64 = sig.params.start.to_u64()
+    let end: u64 = i + sig.params.len.to_u64()
+    while i < end {
+        walk_sort_stats(arena, arena.sorted_vars[i].sort, mut stats)
+        i += 1u64
+    }
+    walk_sort_stats(arena, sig.result, mut stats)
+}
+
+/// Accumulate structural statistics for one parsed [[Command]] in `arena` (zero heap allocations).
+pub fn collect_command_stats(arena: AstArena, cmd: Command, mut stats: ScriptStats) {
+    stats.commands += 1u64
+    match cmd {
+        .Assert { term } => {
+            stats.asserts += 1u64
+            walk_term_stats(arena, term, 0u32, mut stats)
+        },
+        .DeclareConst { sort, .. } => walk_sort_stats(arena, sort, mut stats),
+        .DeclareDatatype { datatype, .. } => walk_datatype_dec_stats(arena, datatype, mut stats),
+        .DeclareDatatypes { datatypes } => {
+            let i: u64 = datatypes.start.to_u64()
+            let end: u64 = i + datatypes.len.to_u64()
+            while i < end {
+                walk_datatype_dec_stats(arena, arena.datatype_entries[i].dec, mut stats)
+                i += 1u64
+            }
+        },
+        .DeclareFun { params, result, .. } => {
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                walk_sort_stats(arena, arena.sort_lists[i], mut stats)
+                i += 1u64
+            }
+            walk_sort_stats(arena, result, mut stats)
+        },
+        .DefineFun { sig, body } | .DefineFunRec { sig, body } => {
+            walk_function_dec_stats(arena, sig, mut stats)
+            walk_term_stats(arena, body, 0u32, mut stats)
+        },
+        .DefineFunsRec { defs } => {
+            let i: u64 = defs.start.to_u64()
+            let end: u64 = i + defs.len.to_u64()
+            while i < end {
+                let def: FunctionDef = arena.function_defs[i]
+                walk_function_dec_stats(arena, def.sig, mut stats)
+                walk_term_stats(arena, def.body, 0u32, mut stats)
+                i += 1u64
+            }
+        },
+        .DefineSort { sort, .. } => walk_sort_stats(arena, sort, mut stats),
+        .GetValue { terms } => {
+            let i: u64 = terms.start.to_u64()
+            let end: u64 = i + terms.len.to_u64()
+            while i < end {
+                walk_term_stats(arena, arena.term_lists[i], 0u32, mut stats)
+                i += 1u64
+            }
+        },
+        .SetInfo { value, .. } | .SetOption { value, .. } => {
+            stats.attributes += 1u64
+            walk_attr_value_stats(arena, value, mut stats)
+        },
+        .CheckSat | .CheckSatAssuming { .. } | .DeclareSort { .. } | .Echo { .. }
+        | .Exit | .GetAssertions | .GetAssignment | .GetInfo { .. } | .GetModel
+        | .GetOption { .. } | .GetProof | .GetUnsatAssumptions | .GetUnsatCore
+        | .Pop { .. } | .Push { .. } | .Reset | .ResetAssertions | .SetLogic { .. } => (),
+    }
+}
+
+/// Collect aggregate [[ScriptStats]] across every command stored in `arena` (zero heap allocations).
+pub fn collect_arena_stats(arena: AstArena) -> ScriptStats {
+    let stats: ScriptStats = ScriptStats.empty()
+    let i: u64 = 0u64
+    let n: u64 = arena.commands.len()
+    while i < n {
+        collect_command_stats(arena, arena.commands[i], mut stats)
+        i += 1u64
+    }
+    stats
+}
+
+/// Collect aggregate [[ScriptStats]] for an owned [[Script]] (zero heap allocations).
+pub fn collect_script_stats(s: Script) -> ScriptStats {
+    collect_arena_stats(s.arena)
+}
+
+/// Stream-validate an entire SMT-LIB 2.6 script with bounded working memory
+/// (one command at a time in a reused [[AstArena]]) and return its [[ScriptStats]].
+pub fn validate_script(src: [u8]) -> ScriptStats fails { ParseError } {
+    validate_script_with_config(src, ParserConfig.default())?
+}
+
+/// Stream-validate an SMT-LIB 2.6 script with custom [[ParserConfig]] and return [[ScriptStats]].
+pub fn validate_script_with_config(
+    src: [u8],
+    cfg: ParserConfig,
+) -> ScriptStats fails { ParseError } {
+    let stream: CommandStream = CommandStream.with_config(src, cfg)
+    let arena: AstArena = AstArena.with_capacity(256u64)
+    let stats: ScriptStats = ScriptStats.empty()
+    loop {
+        match stream.next_into(mut arena)? {
+            .Some(cmd) => collect_command_stats(arena, cmd, mut stats),
+            .None => break,
+        }
+    }
+    stats
+}
+
+/// Extract the distinct declared top-level symbol names (`declare-const`, `declare-fun`,
+/// `declare-sort`, `declare-datatype`, `declare-datatypes`, `define-sort`, `define-fun`,
+/// `define-fun-rec`, `define-funs-rec`) in insertion order using a keyed `std.SecureMap`.
+pub fn collect_declared_symbols_with_key(s: Script, key: std.crypto.SipKey) -> Vec<str> {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(key)
+    let out: Vec<str> = Vec.new<str>()
+    let src: [u8] = s.source.view_of()
+    let i: u64 = 0u64
+    let n: u64 = s.arena.commands.len()
+    while i < n {
+        match s.arena.commands[i] {
+            .DeclareConst { symbol, .. }
+            | .DeclareFun { symbol, .. }
+            | .DeclareSort { symbol, .. }
+            | .DeclareDatatype { symbol, .. }
+            | .DefineSort { symbol, .. } => {
+                let name: str = s.arena.text_str(src, symbol)
+                if !seen.contains_str(name) {
+                    seen.insert(name.clone(), true)
+                    out.push(move name)
+                }
+            },
+            .DefineFun { sig, .. } | .DefineFunRec { sig, .. } => {
+                let name: str = s.arena.text_str(src, sig.name)
+                if !seen.contains_str(name) {
+                    seen.insert(name.clone(), true)
+                    out.push(move name)
+                }
+            },
+            .DeclareDatatypes { datatypes } => {
+                let j: u64 = datatypes.start.to_u64()
+                let end: u64 = j + datatypes.len.to_u64()
+                while j < end {
+                    let name: str = s.arena.text_str(src, s.arena.datatype_entries[j].symbol)
+                    if !seen.contains_str(name) {
+                        seen.insert(name.clone(), true)
+                        out.push(move name)
+                    }
+                    j += 1u64
+                }
+            },
+            .DefineFunsRec { defs } => {
+                let j: u64 = defs.start.to_u64()
+                let end: u64 = j + defs.len.to_u64()
+                while j < end {
+                    let name: str = s.arena.text_str(src, s.arena.function_defs[j].sig.name)
+                    if !seen.contains_str(name) {
+                        seen.insert(name.clone(), true)
+                        out.push(move name)
+                    }
+                    j += 1u64
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Extract distinct declared top-level symbol names in insertion order (pure, deterministic key).
+pub fn collect_declared_symbols(s: Script) -> Vec<str> {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x53u8, 0x4Du8, 0x54u8, 0x4Cu8, 0x49u8, 0x42u8, 0x32u8, 0x36u8,
+        0x73u8, 0x6Du8, 0x74u8, 0x32u8, 0x73u8, 0x79u8, 0x6Du8, 0x73u8,
+    ])
+    collect_declared_symbols_with_key(s, key)
+}

@@ -1,0 +1,97 @@
+/// Source span, position, and zero-allocation error taxonomy for the SMT-LIB 2.6
+/// lexer and parser.
+namespace smtlib2
+
+/// Half-open byte span `[start..end)` with 1-based `(line, col)` start location.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+    pub line: u32
+    pub col: u32
+}
+
+/// 1-based `(line, col)` cursor position and 0-based byte offset in the source stream.
+@derive(Copy, Eq, Hash, Show)
+pub struct Position {
+    pub offset: u32
+    pub line: u32
+    pub col: u32
+}
+
+/// Classification of lexical and syntactic failures defined by SMT-LIB 2.6.
+@derive(Copy, Eq, Hash, Show)
+pub enum ErrorKind {
+    /// Unexpected byte outside any valid SMT-LIB 2.6 token.
+    UnexpectedByte
+    /// Quoted symbol `|...|` reached end-of-input without a closing `|`.
+    UnterminatedQuotedSymbol
+    /// Quoted symbol `|...|` contained a forbidden backslash `\` (SMT-LIB 2.6 §3.1).
+    InvalidQuotedSymbol
+    /// Quoted symbol or string literal contained invalid UTF-8 byte sequences.
+    InvalidUtf8
+    /// String literal `"..."` reached end-of-input without a closing `"`.
+    UnterminatedString
+    /// Numeral has a forbidden leading zero (e.g. `0123`).
+    InvalidNumeral
+    /// Decimal literal has no fractional digits after `.` (e.g. `12.`).
+    InvalidDecimal
+    /// `#` literal was not `#x<hex>+` or `#b<bin>+`.
+    InvalidHashLiteral
+    /// Keyword `:` was not followed by at least one simple-symbol byte.
+    InvalidKeyword
+    /// Input exceeds the 4 GiB 32-bit offset limit of `AstArena`.
+    InputTooLarge
+    /// Unexpected end-of-input inside an unfinished command, term, sort, or list.
+    UnexpectedEof
+    /// Expected `(`.
+    ExpectedLParen
+    /// Expected `)`.
+    ExpectedRParen
+    /// Expected a valid SMT-LIB 2.6 command name after top-level `(`.
+    ExpectedCommand
+    /// Expected a symbol (simple or quoted).
+    ExpectedSymbol
+    /// Expected a keyword (`:<symbol>`).
+    ExpectedKeyword
+    /// Expected a numeral token.
+    ExpectedNumeral
+    /// Expected a string literal token.
+    ExpectedString
+    /// Expected a sort (identifier or parameterized sort).
+    ExpectedSort
+    /// Expected a term.
+    ExpectedTerm
+    /// Expected an S-expression.
+    ExpectedSExpr
+    /// Expected an index (numeral or symbol) inside `(_ <symbol> <index>+)`.
+    ExpectedIndex
+    /// Expected a qualified identifier (`<identifier>` or `(as <identifier> <sort>)`).
+    ExpectedQualIdentifier
+    /// Expected `not` inside `(not <symbol>)` in `check-sat-assuming`.
+    ExpectedNot
+    /// Expected at least one element in a non-empty list (`+` production).
+    ExpectedNonEmptyList
+    /// Expected a valid attribute value, keyword, or `)`.
+    ExpectedAttributeValue
+    /// Expected end-of-input after a single-item parse (`parse_command`/`parse_term`/`parse_sort`).
+    ExpectedEof
+    /// Mismatched list lengths in `declare-datatypes` or `define-funs-rec`.
+    ArityMismatch
+    /// Nesting depth exceeded `ParserConfig.max_depth`.
+    MaxDepthExceeded
+}
+
+/// Recoverable lexical or syntactic error with exact source [[Span]].
+/// `@derive(Copy)` with zero heap allocations so error paths stay allocation-free.
+@derive(Copy, Eq, Hash, Show)
+pub struct ParseError {
+    pub kind: ErrorKind
+    pub span: Span
+}
+
+/// Construct a [[ParseError]] from an [[ErrorKind]] and [[Span]].
+@inline(always)
+pub fn ParseError.new(kind: ErrorKind, span: Span) -> ParseError {
+    ParseError { kind: kind, span: span }
+}

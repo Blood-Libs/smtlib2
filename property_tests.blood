@@ -1,0 +1,295 @@
+/// Property-based round-trip tests and arbitrary-byte fuzz tests using `std.Tape`.
+namespace smtlib2
+
+priv fn gen_symbol_bytes(mut t: std.Tape) -> Vec<u8> {
+    let mode: u64 = t.pick(5u64)
+    if mode == 0u64 {
+        // Reserved word — must be quoted on format and preserved on re-parse
+        let words: [str; 6] = ["let", "assert", "forall", "match", "as", "_"]
+        return std.bytes.of_str(words[t.pick(6u64)])
+    }
+    if mode == 1u64 {
+        return std.bytes.of_str("")
+    }
+    let len: u64 = 1u64 + t.pick(12u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        // Printable ASCII excluding '|' (0x7C) and '\' (0x5C)
+        let b: u8 = (32u64 + t.pick(95u64)).to_u8()
+        if b == '|' || b == '\\' {
+            out.push('_')
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn gen_string_bytes(mut t: std.Tape) -> Vec<u8> {
+    let len: u64 = t.pick(24u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let pick: u64 = t.pick(10u64)
+        if pick == 0u64 {
+            out.push('"')
+        } else if pick == 1u64 {
+            out.push('\n')
+        } else {
+            out.push((32u64 + t.pick(95u64)).to_u8())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn gen_sort_into(mut t: std.Tape, depth: u32, mut out: std.bytes.Bytes) {
+    if depth >= 2u32 || t.pick(3u64) != 0u64 {
+        let k: u64 = t.pick(4u64)
+        if k == 0u64 { out.push_str("Int") }
+        else if k == 1u64 { out.push_str("Bool") }
+        else if k == 2u64 { out.push_str("Real") }
+        else {
+            out.push_str("(_ BitVec ")
+            out.push_u64(1u64 + t.pick(64u64))
+            out.push_byte(')')
+        }
+    } else {
+        out.push_str("(Array ")
+        gen_sort_into(mut t, depth + 1u32, mut out)
+        out.push_byte(' ')
+        gen_sort_into(mut t, depth + 1u32, mut out)
+        out.push_byte(')')
+    }
+}
+
+priv fn gen_term_into(mut t: std.Tape, depth: u32, mut out: std.bytes.Bytes) {
+    let vars: [str; 4] = ["x", "y", "z", "w"]
+    if depth >= 3u32 {
+        let leaf: u64 = t.pick(5u64)
+        match leaf {
+            0u64 => out.push_u64(t.pick(10000u64)),
+            1u64 => {
+                out.push_u64(t.pick(100u64))
+                out.push_byte('.')
+                out.push_u64(t.pick(1000u64))
+            },
+            2u64 => {
+                out.push_str("#x")
+                let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+                let n: u64 = 1u64 + t.pick(8u64)
+                let i: u64 = 0u64
+                while i < n {
+                    out.push_byte(hex[t.pick(16u64)])
+                    i += 1u64
+                }
+            },
+            3u64 => {
+                out.push_str("#b")
+                let n: u64 = 1u64 + t.pick(8u64)
+                let i: u64 = 0u64
+                while i < n {
+                    out.push_byte(if t.pick(2u64) == 0u64 { '0' } else { '1' })
+                    i += 1u64
+                }
+            },
+            _ => out.push_str(vars[t.pick(4u64)]),
+        }
+        return
+    }
+
+    let kind: u64 = t.pick(7u64)
+    match kind {
+        0u64 => {
+            let ops: [str; 4] = ["+", "-", "*", "="]
+            out.push_byte('(')
+            out.push_str(ops[t.pick(4u64)])
+            let argc: u64 = 1u64 + t.pick(3u64)
+            let i: u64 = 0u64
+            while i < argc {
+                out.push_byte(' ')
+                gen_term_into(mut t, depth + 1u32, mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+        1u64 => {
+            out.push_str("(let ((v ")
+            gen_term_into(mut t, depth + 1u32, mut out)
+            out.push_str(")) ")
+            gen_term_into(mut t, depth + 1u32, mut out)
+            out.push_byte(')')
+        },
+        2u64 => {
+            out.push_str("(forall ((q ")
+            gen_sort_into(mut t, 0u32, mut out)
+            out.push_str(")) ")
+            gen_term_into(mut t, depth + 1u32, mut out)
+            out.push_byte(')')
+        },
+        3u64 => {
+            out.push_str("(exists ((q ")
+            gen_sort_into(mut t, 0u32, mut out)
+            out.push_str(")) ")
+            gen_term_into(mut t, depth + 1u32, mut out)
+            out.push_byte(')')
+        },
+        4u64 => {
+            out.push_str("(! ")
+            gen_term_into(mut t, depth + 1u32, mut out)
+            out.push_str(" :named n")
+            out.push_u64(t.pick(100u64))
+            out.push_byte(')')
+        },
+        5u64 => {
+            out.push_str("(as nil ")
+            gen_sort_into(mut t, 0u32, mut out)
+            out.push_byte(')')
+        },
+        _ => gen_term_into(mut t, 3u32, mut out),
+    }
+}
+
+test "prop_symbol_and_string_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let sym: Vec<u8> = gen_symbol_bytes(mut t)
+        let msg: Vec<u8> = gen_string_bytes(mut t)
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_str("(declare-const ")
+        format_symbol_into(sym.view_of(), mut buf)
+        buf.push_str(" Int)\n(echo ")
+        format_string_into(msg.view_of(), mut buf)
+        buf.push_byte(')')
+
+        let s: Script = parse_script_bytes(buf.view_of())?
+        assert s.len() == 2u64
+        match s.command(0u64) {
+            .DeclareConst { symbol, .. } => {
+                let got: [u8] = s.text_bytes(symbol)
+                assert got.len() == sym.len()
+                let i: u64 = 0u64
+                while i < got.len() {
+                    assert got[i] == sym[i]
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+        match s.command(1u64) {
+            .Echo { message } => {
+                let got: [u8] = s.text_bytes(message)
+                assert got.len() == msg.len()
+                let i: u64 = 0u64
+                while i < got.len() {
+                    assert got[i] == msg[i]
+                    i += 1u64
+                }
+            },
+            _ => assert false,
+        }
+
+        // Canonical format idempotency
+        let f1: str = format_script(s)
+        let s2: Script = parse_script(f1)?
+        assert format_script(s2) == f1
+    }
+}
+
+test "prop_random_valid_scripts_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cmds: u64 = 1u64 + t.pick(8u64)
+    let i: u64 = 0u64
+    while i < cmds {
+        let kind: u64 = t.pick(6u64)
+        match kind {
+            0u64 => {
+                buf.push_str("(declare-const v")
+                buf.push_u64(i)
+                buf.push_byte(' ')
+                gen_sort_into(mut t, 0u32, mut buf)
+                buf.push_str(")\n")
+            },
+            1u64 => {
+                buf.push_str("(assert ")
+                gen_term_into(mut t, 0u32, mut buf)
+                buf.push_str(")\n")
+            },
+            2u64 => {
+                buf.push_str("(define-fun fn")
+                buf.push_u64(i)
+                buf.push_str(" ((a Int)) ")
+                gen_sort_into(mut t, 0u32, mut buf)
+                buf.push_byte(' ')
+                gen_term_into(mut t, 1u32, mut buf)
+                buf.push_str(")\n")
+            },
+            3u64 => {
+                buf.push_str("(push ")
+                buf.push_u64(1u64 + t.pick(4u64))
+                buf.push_str(")\n")
+            },
+            4u64 => buf.push_str("(check-sat)\n"),
+            _ => {
+                buf.push_str("(get-value (")
+                gen_term_into(mut t, 1u32, mut buf)
+                buf.push_str("))\n")
+            },
+        }
+        i += 1u64
+    }
+
+    let s1: Script = parse_script_bytes(buf.view_of())?
+    assert s1.len() == cmds
+    let fmt1: str = format_script(s1)
+    let s2: Script = parse_script(fmt1)?
+    let fmt2: str = format_script(s2)
+    assert fmt1 == fmt2
+    assert collect_script_stats(s1) == collect_script_stats(s2)
+}
+
+test "prop_arbitrary_bytes_never_panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        // Bias half the bytes toward SMT-LIB syntax characters to probe deeper parser states
+        if t.pick(2u64) == 0u64 {
+            let alphabet: [u8; 24] = [
+                '(', ')', ' ', '\n', ';', '|', '"', '#', 'x', 'b', ':', '_', '!',
+                '0', '1', 'a', 's', 'l', 'e', 't', '.', '\\', 0u8, 0xFFu8,
+            ]
+            raw.push(alphabet[t.pick(24u64)])
+        } else {
+            raw.push(t.pick(256u64).to_u8())
+        }
+        i += 1u64
+    }
+
+    let _ = try tokenize(raw.view_of())
+    let parsed: Result<Script, ParseError> = try parse_script_with_config(
+        raw.view_of(),
+        ParserConfig { max_depth: 32u32 },
+    )
+    let val_res: Result<ScriptStats, ParseError> = try validate_script_with_config(
+        raw.view_of(),
+        ParserConfig { max_depth: 32u32 },
+    )
+    assert parsed.is_ok() == val_res.is_ok()
+    match parsed {
+        .Ok(s) => {
+            let fmt: str = format_script(s)
+            let s2: Script = parse_script_with_config(
+                std.bytes.of_str(fmt).view_of(),
+                ParserConfig { max_depth: 64u32 },
+            )?
+            assert s2.len() == s.len()
+        },
+        .Err(_) => (),
+    }
+}

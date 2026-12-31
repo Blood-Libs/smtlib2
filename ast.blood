@@ -1,0 +1,579 @@
+/// Compact, cache-friendly flat-arena AST for the complete SMT-LIB 2.6 standard.
+///
+/// Every AST node type (`Command`, `Term`, `Sort`, `QualIdentifier`, `Identifier`,
+/// `SExpr`, `Attribute`, `Constant`, `DatatypeDec`, `FunctionDec`, etc.) is
+/// `@derive(Copy, Eq, Hash, Show)` and stored in contiguous `Vec` buffers inside
+/// [[AstArena]] with zero per-node heap allocations (`Box`/`Vec`/`String`).
+namespace smtlib2
+
+// ---------------------------------------------------------------------------
+// Compact copyable arena handles & zero-copy text references
+// ---------------------------------------------------------------------------
+
+/// Contiguous slice range `[start .. start + len)` inside an [[AstArena]] list buffer.
+@derive(Copy, Eq, Hash, Show)
+pub struct Range {
+    pub start: u32
+    pub len: u32
+}
+
+/// Empty [[Range]] (`0..0`).
+@inline(always)
+pub fn Range.empty() -> Range {
+    Range { start: 0u32, len: 0u32 }
+}
+
+/// Zero-copy text reference pointing either into the input source slice (`from_pool == false`)
+/// or into [[AstArena.str_pool]] (`from_pool == true`, used only for unescaped `"..."` strings
+/// containing `""` escapes).
+@derive(Copy, Eq, Hash, Show)
+pub struct TextRef {
+    pub off: u32
+    pub len: u32
+    pub from_pool: bool
+    pub quoted: bool
+}
+
+/// Compact handle into [[AstArena.identifiers]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct IdentId {
+    pub idx: u32
+}
+
+/// Compact handle into [[AstArena.sorts]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SortId {
+    pub idx: u32
+}
+
+/// Compact handle into [[AstArena.qual_ids]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct QualIdId {
+    pub idx: u32
+}
+
+/// Compact handle into [[AstArena.terms]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TermId {
+    pub idx: u32
+}
+
+/// Compact handle into [[AstArena.sexprs]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SExprId {
+    pub idx: u32
+}
+
+/// Compact handle into [[AstArena.commands]].
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CommandId {
+    pub idx: u32
+}
+
+// ---------------------------------------------------------------------------
+// SMT-LIB 2.6 AST node types (all @derive(Copy, Eq, Hash, Show))
+// ---------------------------------------------------------------------------
+
+/// Spec-constant discriminator (SMT-LIB 2.6 §3.1).
+@derive(Copy, Eq, Hash, Show)
+pub enum ConstantKind {
+    Numeral
+    Decimal
+    Hexadecimal
+    Binary
+    StringLit
+}
+
+/// Spec constant (`numeral`, `decimal`, `#x...`, `#b...`, or unescaped string literal).
+@derive(Copy, Eq, Hash, Show)
+pub struct Constant {
+    pub kind: ConstantKind
+    pub text: TextRef
+}
+
+/// Index inside an indexed identifier `(_ <symbol> <index>+)`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Index {
+    Numeral(TextRef)
+    Symbol(TextRef)
+}
+
+/// Identifier: simple `<symbol>` or indexed `(_ <symbol> <index>+)`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Identifier {
+    Simple { pub symbol: TextRef }
+    Indexed { pub symbol: TextRef, pub indices: Range }
+}
+
+/// Sort: simple `<identifier>` or parameterized `(<identifier> <sort>+)`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Sort {
+    Simple { pub ident: IdentId }
+    Parameterized { pub ident: IdentId, pub params: Range }
+}
+
+/// Qualified identifier: `<identifier>` or `(as <identifier> <sort>)`.
+@derive(Copy, Eq, Hash, Show)
+pub enum QualIdentifier {
+    Simple { pub ident: IdentId }
+    Sorted { pub ident: IdentId, pub sort: SortId }
+}
+
+/// S-expression inside attribute values: constant, symbol, keyword, or list.
+@derive(Copy, Eq, Hash, Show)
+pub enum SExpr {
+    Constant(Constant)
+    Symbol(TextRef)
+    Keyword(TextRef)
+    List(Range)
+}
+
+/// Optional value attached to an attribute keyword.
+@derive(Copy, Eq, Hash, Show)
+pub enum AttributeValue {
+    None
+    Constant(Constant)
+    Symbol(TextRef)
+    SExprs(Range)
+}
+
+/// Attribute `<keyword> <attribute_value>?`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Attribute {
+    pub keyword: TextRef
+    pub value: AttributeValue
+}
+
+/// Variable binding `(<symbol> <term>)` inside a `let` term.
+@derive(Copy, Eq, Hash, Show)
+pub struct VarBinding {
+    pub symbol: TextRef
+    pub term: TermId
+}
+
+/// Sorted variable `(<symbol> <sort>)` inside `forall`, `exists`, or `define-fun*`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SortedVar {
+    pub symbol: TextRef
+    pub sort: SortId
+}
+
+/// One branch `(<pattern> <term>)` inside a `match` term (`pattern` is a non-empty `symbol_lists` range).
+@derive(Copy, Eq, Hash, Show)
+pub struct MatchCase {
+    pub pattern: Range
+    pub term: TermId
+}
+
+/// SMT-LIB 2.6 term (all 8 productions from §3.6).
+@derive(Copy, Eq, Hash, Show)
+pub enum Term {
+    Constant(Constant)
+    QualId(QualIdId)
+    Application { pub qual_id: QualIdId, pub args: Range }
+    Let { pub bindings: Range, pub body: TermId }
+    Forall { pub vars: Range, pub body: TermId }
+    Exists { pub vars: Range, pub body: TermId }
+    Match { pub scrutinee: TermId, pub cases: Range }
+    Attributes { pub term: TermId, pub attrs: Range }
+}
+
+/// Propositional literal `<symbol>` or `(not <symbol>)` in `check-sat-assuming`.
+@derive(Copy, Eq, Hash, Show)
+pub struct PropLiteral {
+    pub symbol: TextRef
+    pub positive: bool
+}
+
+/// Datatype constructor selector `(<symbol> <sort>)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SelectorDec {
+    pub symbol: TextRef
+    pub sort: SortId
+}
+
+/// Datatype constructor declaration `(<symbol> <selector_dec>*)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ConstructorDec {
+    pub symbol: TextRef
+    pub selectors: Range
+}
+
+/// Datatype declaration `(<constructor_dec>+)` or `(par (<symbol>+) (<constructor_dec>+))`.
+@derive(Copy, Eq, Hash, Show)
+pub struct DatatypeDec {
+    pub params: Range
+    pub constructors: Range
+}
+
+/// One sort+datatype declaration pair inside `declare-datatypes`.
+@derive(Copy, Eq, Hash, Show)
+pub struct DatatypeEntry {
+    pub symbol: TextRef
+    pub arity: TextRef
+    pub dec: DatatypeDec
+}
+
+/// Function signature `<symbol> (<sorted_var>*) <sort>` used by `define-fun*`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FunctionDec {
+    pub name: TextRef
+    pub params: Range
+    pub result: SortId
+}
+
+/// Function signature + body pair inside `define-funs-rec`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FunctionDef {
+    pub sig: FunctionDec
+    pub body: TermId
+}
+
+/// All 30 official SMT-LIB 2.6 script commands (§3.9).
+@derive(Copy, Eq, Hash, Show)
+pub enum Command {
+    Assert { pub term: TermId }
+    CheckSat
+    CheckSatAssuming { pub literals: Range }
+    DeclareConst { pub symbol: TextRef, pub sort: SortId }
+    DeclareDatatype { pub symbol: TextRef, pub datatype: DatatypeDec }
+    DeclareDatatypes { pub datatypes: Range }
+    DeclareFun { pub symbol: TextRef, pub params: Range, pub result: SortId }
+    DeclareSort { pub symbol: TextRef, pub arity: TextRef }
+    DefineFun { pub sig: FunctionDec, pub body: TermId }
+    DefineFunRec { pub sig: FunctionDec, pub body: TermId }
+    DefineFunsRec { pub defs: Range }
+    DefineSort { pub symbol: TextRef, pub params: Range, pub sort: SortId }
+    Echo { pub message: TextRef }
+    Exit
+    GetAssertions
+    GetAssignment
+    GetInfo { pub flag: TextRef }
+    GetModel
+    GetOption { pub keyword: TextRef }
+    GetProof
+    GetUnsatAssumptions
+    GetUnsatCore
+    GetValue { pub terms: Range }
+    Pop { pub level: TextRef }
+    Push { pub level: TextRef }
+    Reset
+    ResetAssertions
+    SetInfo { pub keyword: TextRef, pub value: AttributeValue }
+    SetLogic { pub symbol: TextRef }
+    SetOption { pub keyword: TextRef, pub value: AttributeValue }
+}
+
+// ---------------------------------------------------------------------------
+// Flat reusable AstArena with built-in scratch stacks
+// ---------------------------------------------------------------------------
+
+/// Flat, reusable arena holding all AST nodes and contiguous child lists for
+/// either a single streamed command or an entire SMT-LIB 2.6 script.
+///
+/// Built-in scratch stacks allow arbitrarily nested recursive parsing without
+/// allocating temporary `Vec`s per AST node; calling `arena.clear()` resets all
+/// logical lengths to 0 while keeping backing capacity hot in L1/L2 cache.
+pub struct AstArena {
+    pub commands: Vec<Command>
+    pub terms: Vec<Term>
+    pub sorts: Vec<Sort>
+    pub qual_ids: Vec<QualIdentifier>
+    pub identifiers: Vec<Identifier>
+    pub sexprs: Vec<SExpr>
+    pub indices: Vec<Index>
+    pub term_lists: Vec<TermId>
+    pub sort_lists: Vec<SortId>
+    pub sexpr_lists: Vec<SExprId>
+    pub symbol_lists: Vec<TextRef>
+    pub attributes: Vec<Attribute>
+    pub var_bindings: Vec<VarBinding>
+    pub sorted_vars: Vec<SortedVar>
+    pub match_cases: Vec<MatchCase>
+    pub prop_literals: Vec<PropLiteral>
+    pub selectors: Vec<SelectorDec>
+    pub constructors: Vec<ConstructorDec>
+    pub datatype_entries: Vec<DatatypeEntry>
+    pub function_defs: Vec<FunctionDef>
+    pub str_pool: std.bytes.Bytes
+    // Internal scratch stacks for contiguous child-slice assembly during recursion
+    pub scratch_terms: Vec<TermId>
+    pub scratch_sorts: Vec<SortId>
+    pub scratch_sexprs: Vec<SExprId>
+    pub scratch_indices: Vec<Index>
+    pub scratch_symbols: Vec<TextRef>
+    pub scratch_attrs: Vec<Attribute>
+    pub scratch_bindings: Vec<VarBinding>
+    pub scratch_sorted_vars: Vec<SortedVar>
+    pub scratch_match_cases: Vec<MatchCase>
+    pub scratch_selectors: Vec<SelectorDec>
+    pub scratch_constructors: Vec<ConstructorDec>
+    pub scratch_fn_decs: Vec<FunctionDec>
+    pub scratch_dt_sorts: Vec<TextRef>
+    pub scratch_dt_arities: Vec<TextRef>
+}
+
+/// Allocate an empty [[AstArena]] with default small initial capacities.
+pub fn AstArena.new() -> AstArena {
+    AstArena {
+        commands: Vec.new<Command>(),
+        terms: Vec.new<Term>(),
+        sorts: Vec.new<Sort>(),
+        qual_ids: Vec.new<QualIdentifier>(),
+        identifiers: Vec.new<Identifier>(),
+        sexprs: Vec.new<SExpr>(),
+        indices: Vec.new<Index>(),
+        term_lists: Vec.new<TermId>(),
+        sort_lists: Vec.new<SortId>(),
+        sexpr_lists: Vec.new<SExprId>(),
+        symbol_lists: Vec.new<TextRef>(),
+        attributes: Vec.new<Attribute>(),
+        var_bindings: Vec.new<VarBinding>(),
+        sorted_vars: Vec.new<SortedVar>(),
+        match_cases: Vec.new<MatchCase>(),
+        prop_literals: Vec.new<PropLiteral>(),
+        selectors: Vec.new<SelectorDec>(),
+        constructors: Vec.new<ConstructorDec>(),
+        datatype_entries: Vec.new<DatatypeEntry>(),
+        function_defs: Vec.new<FunctionDef>(),
+        str_pool: std.bytes.Bytes.new(),
+        scratch_terms: Vec.new<TermId>(),
+        scratch_sorts: Vec.new<SortId>(),
+        scratch_sexprs: Vec.new<SExprId>(),
+        scratch_indices: Vec.new<Index>(),
+        scratch_symbols: Vec.new<TextRef>(),
+        scratch_attrs: Vec.new<Attribute>(),
+        scratch_bindings: Vec.new<VarBinding>(),
+        scratch_sorted_vars: Vec.new<SortedVar>(),
+        scratch_match_cases: Vec.new<MatchCase>(),
+        scratch_selectors: Vec.new<SelectorDec>(),
+        scratch_constructors: Vec.new<ConstructorDec>(),
+        scratch_fn_decs: Vec.new<FunctionDec>(),
+        scratch_dt_sorts: Vec.new<TextRef>(),
+        scratch_dt_arities: Vec.new<TextRef>(),
+    }
+}
+
+/// Allocate an [[AstArena]] pre-sized for either single-command streaming (`hint_nodes` ~ 256)
+/// or full-script parsing (`hint_nodes` ~ `src.len() / 8`).
+pub fn AstArena.with_capacity(hint_nodes: u64) -> AstArena {
+    let n: u64 = if hint_nodes < 16u64 { 16u64 } else { hint_nodes }
+    let small: u64 = if n / 4u64 < 8u64 { 8u64 } else { n / 4u64 }
+    let tiny: u64 = if n / 8u64 < 8u64 { 8u64 } else { n / 8u64 }
+    AstArena {
+        commands: Vec.with_capacity<Command>(tiny),
+        terms: Vec.with_capacity<Term>(n),
+        sorts: Vec.with_capacity<Sort>(small),
+        qual_ids: Vec.with_capacity<QualIdentifier>(n),
+        identifiers: Vec.with_capacity<Identifier>(n),
+        sexprs: Vec.with_capacity<SExpr>(tiny),
+        indices: Vec.with_capacity<Index>(tiny),
+        term_lists: Vec.with_capacity<TermId>(n),
+        sort_lists: Vec.with_capacity<SortId>(small),
+        sexpr_lists: Vec.with_capacity<SExprId>(tiny),
+        symbol_lists: Vec.with_capacity<TextRef>(tiny),
+        attributes: Vec.with_capacity<Attribute>(tiny),
+        var_bindings: Vec.with_capacity<VarBinding>(tiny),
+        sorted_vars: Vec.with_capacity<SortedVar>(small),
+        match_cases: Vec.with_capacity<MatchCase>(tiny),
+        prop_literals: Vec.with_capacity<PropLiteral>(tiny),
+        selectors: Vec.with_capacity<SelectorDec>(tiny),
+        constructors: Vec.with_capacity<ConstructorDec>(tiny),
+        datatype_entries: Vec.with_capacity<DatatypeEntry>(tiny),
+        function_defs: Vec.with_capacity<FunctionDef>(tiny),
+        str_pool: std.bytes.Bytes.with_capacity(64u64),
+        scratch_terms: Vec.with_capacity<TermId>(64u64),
+        scratch_sorts: Vec.with_capacity<SortId>(16u64),
+        scratch_sexprs: Vec.with_capacity<SExprId>(32u64),
+        scratch_indices: Vec.with_capacity<Index>(16u64),
+        scratch_symbols: Vec.with_capacity<TextRef>(32u64),
+        scratch_attrs: Vec.with_capacity<Attribute>(16u64),
+        scratch_bindings: Vec.with_capacity<VarBinding>(32u64),
+        scratch_sorted_vars: Vec.with_capacity<SortedVar>(32u64),
+        scratch_match_cases: Vec.with_capacity<MatchCase>(16u64),
+        scratch_selectors: Vec.with_capacity<SelectorDec>(16u64),
+        scratch_constructors: Vec.with_capacity<ConstructorDec>(16u64),
+        scratch_fn_decs: Vec.with_capacity<FunctionDec>(8u64),
+        scratch_dt_sorts: Vec.with_capacity<TextRef>(8u64),
+        scratch_dt_arities: Vec.with_capacity<TextRef>(8u64),
+    }
+}
+
+/// Reset all AST and scratch vectors to length 0 while retaining allocated capacity.
+@inline
+pub fn AstArena.clear(mut a: AstArena) {
+    a.commands.clear()
+    a.terms.clear()
+    a.sorts.clear()
+    a.qual_ids.clear()
+    a.identifiers.clear()
+    a.sexprs.clear()
+    a.indices.clear()
+    a.term_lists.clear()
+    a.sort_lists.clear()
+    a.sexpr_lists.clear()
+    a.symbol_lists.clear()
+    a.attributes.clear()
+    a.var_bindings.clear()
+    a.sorted_vars.clear()
+    a.match_cases.clear()
+    a.prop_literals.clear()
+    a.selectors.clear()
+    a.constructors.clear()
+    a.datatype_entries.clear()
+    a.function_defs.clear()
+    a.str_pool.clear()
+    a.scratch_terms.clear()
+    a.scratch_sorts.clear()
+    a.scratch_sexprs.clear()
+    a.scratch_indices.clear()
+    a.scratch_symbols.clear()
+    a.scratch_attrs.clear()
+    a.scratch_bindings.clear()
+    a.scratch_sorted_vars.clear()
+    a.scratch_match_cases.clear()
+    a.scratch_selectors.clear()
+    a.scratch_constructors.clear()
+    a.scratch_fn_decs.clear()
+    a.scratch_dt_sorts.clear()
+    a.scratch_dt_arities.clear()
+}
+
+/// Resolve a [[TextRef]] to its zero-copy byte slice from `src` or `a.str_pool`.
+@inline(always)
+pub fn AstArena.text_bytes(a: AstArena, src: [u8], tr: TextRef) -> [u8] from { a, src } {
+    let off: u64 = tr.off.to_u64()
+    let end: u64 = off + tr.len.to_u64()
+    if tr.from_pool {
+        a.str_pool.view_of()[off..end]
+    } else {
+        src[off..end]
+    }
+}
+
+/// Copy a [[TextRef]] into an owned UTF-8 `str` (all validated tokens are valid UTF-8).
+pub fn AstArena.text_str(a: AstArena, src: [u8], tr: TextRef) -> str {
+    let bytes: [u8] = a.text_bytes(src, tr)
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// Unescape an SMT-LIB 2.6 string literal payload (`""` -> `"`) into `a.str_pool`
+/// and return its pooled [[TextRef]].
+pub fn AstArena.intern_unescaped_string(mut a: AstArena, src: [u8], start: u32, end: u32) -> TextRef {
+    let pool_off: u32 = a.str_pool.len().to_u32()
+    let p: u64 = start.to_u64()
+    let lim: u64 = end.to_u64()
+    while p < lim {
+        let b: u8 = src[p]
+        a.str_pool.push_byte(b)
+        if b == '"' && p + 1u64 < lim && src[p + 1u64] == '"' {
+            p += 2u64
+        } else {
+            p += 1u64
+        }
+    }
+    let pool_len: u32 = a.str_pool.len().to_u32() - pool_off
+    TextRef { off: pool_off, len: pool_len, from_pool: true, quoted: false }
+}
+
+/// Push an [[Identifier]] and return its [[IdentId]].
+@inline(always)
+pub fn AstArena.push_ident(mut a: AstArena, id: Identifier) -> IdentId {
+    let idx: u32 = a.identifiers.len().to_u32()
+    a.identifiers.push(id)
+    IdentId { idx: idx }
+}
+
+/// Push a [[Sort]] and return its [[SortId]].
+@inline(always)
+pub fn AstArena.push_sort(mut a: AstArena, s: Sort) -> SortId {
+    let idx: u32 = a.sorts.len().to_u32()
+    a.sorts.push(s)
+    SortId { idx: idx }
+}
+
+/// Push a [[QualIdentifier]] and return its [[QualIdId]].
+@inline(always)
+pub fn AstArena.push_qual_id(mut a: AstArena, q: QualIdentifier) -> QualIdId {
+    let idx: u32 = a.qual_ids.len().to_u32()
+    a.qual_ids.push(q)
+    QualIdId { idx: idx }
+}
+
+/// Push a [[Term]] and return its [[TermId]].
+@inline(always)
+pub fn AstArena.push_term(mut a: AstArena, t: Term) -> TermId {
+    let idx: u32 = a.terms.len().to_u32()
+    a.terms.push(t)
+    TermId { idx: idx }
+}
+
+/// Push an [[SExpr]] and return its [[SExprId]].
+@inline(always)
+pub fn AstArena.push_sexpr(mut a: AstArena, sx: SExpr) -> SExprId {
+    let idx: u32 = a.sexprs.len().to_u32()
+    a.sexprs.push(sx)
+    SExprId { idx: idx }
+}
+
+/// Push a [[Command]] and return its [[CommandId]].
+@inline(always)
+pub fn AstArena.push_command(mut a: AstArena, cmd: Command) -> CommandId {
+    let idx: u32 = a.commands.len().to_u32()
+    a.commands.push(cmd)
+    CommandId { idx: idx }
+}
+
+// ---------------------------------------------------------------------------
+// Owned containers (Script, ParsedTerm, ParsedSort)
+// ---------------------------------------------------------------------------
+
+/// Self-contained parsed SMT-LIB 2.6 script owning both its source bytes and [[AstArena]].
+pub struct Script {
+    pub source: Vec<u8>
+    pub arena: AstArena
+}
+
+/// Number of commands parsed in `s`.
+@inline
+pub fn Script.len(s: Script) -> u64 {
+    s.arena.commands.len()
+}
+
+/// True iff `s` contains zero commands.
+@inline
+pub fn Script.is_empty(s: Script) -> bool {
+    s.arena.commands.is_empty()
+}
+
+/// Return the command at index `i` (traps if out of bounds).
+@inline
+pub fn Script.command(s: Script, i: u64) -> Command {
+    s.arena.commands[i]
+}
+
+/// Resolve a [[TextRef]] in `s` to its zero-copy byte slice.
+@inline
+pub fn Script.text_bytes(s: Script, tr: TextRef) -> [u8] from { s } {
+    s.arena.text_bytes(s.source.view_of(), tr)
+}
+
+/// Resolve a [[TextRef]] in `s` to an owned `str`.
+@inline
+pub fn Script.text_str(s: Script, tr: TextRef) -> str {
+    s.arena.text_str(s.source.view_of(), tr)
+}
+
+/// Self-contained standalone parsed term (from `parse_term`).
+pub struct ParsedTerm {
+    pub source: Vec<u8>
+    pub arena: AstArena
+    pub root: TermId
+}
+
+/// Self-contained standalone parsed sort (from `parse_sort`).
+pub struct ParsedSort {
+    pub source: Vec<u8>
+    pub arena: AstArena
+    pub root: SortId
+}

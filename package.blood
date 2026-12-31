@@ -1,0 +1,10 @@
+/// Pure Blood parser, flat-arena AST, streaming command reader, zero-alloc
+/// visitor/analyzer, and canonical formatter for the SMT-LIB 2.6 standard.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "smtlib2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

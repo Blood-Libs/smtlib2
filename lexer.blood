@@ -1,0 +1,810 @@
+/// Zero-copy, O(1) LUT-driven lexer for the SMT-LIB 2.6 specification (§3.1).
+///
+/// Covers all lexical categories: whitespace, `; ... \n` comments, `(` / `)`,
+/// numerals (`0` | `[1-9][0-9]*`), decimals (`<numeral>.[0-9]+`),
+/// hexadecimals (`#x[0-9a-fA-F]+`), binaries (`#b[01]+`),
+/// string literals (`"..."` with `""` escape), simple symbols,
+/// quoted symbols (`|...|` without `|` or `\`), keywords (`:<symbol>`),
+/// and all 38 reserved / command words.
+namespace smtlib2
+
+// ---------------------------------------------------------------------------
+// 256-byte ASCII character classification & hexadecimal nibble LUTs
+// ---------------------------------------------------------------------------
+
+/// Whitespace bit: space, `\t`, `\n`, `\r`.
+pub const CLS_WS: u8 = 0x01u8
+/// ASCII decimal digit bit: `'0'..'9'`.
+pub const CLS_DIGIT: u8 = 0x02u8
+/// Simple-symbol start bit: `A-Z`, `a-z`, `~ ! @ $ % ^ & * _ - + = < > . ? /`.
+pub const CLS_SYM_START: u8 = 0x04u8
+/// Simple-symbol continuation mask (`CLS_SYM_START | CLS_DIGIT`).
+pub const CLS_SYM_CONT: u8 = 0x06u8
+/// Hexadecimal digit bit: `'0'..'9'`, `'A'..'F'`, `'a'..'f'`.
+pub const CLS_HEX: u8 = 0x08u8
+/// Binary digit bit: `'0'`, `'1'`.
+pub const CLS_BIN: u8 = 0x10u8
+
+/// O(1) 256-byte classification table for every byte `0x00..=0xFF`.
+pub const CHAR_CLASS: [u8; 256] = [
+    // 0x00..0x0F (\t=0x09, \n=0x0A, \r=0x0D)
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    // 0x10..0x1F
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0x20..0x2F (' ', '!', '$', '%', '&', '*', '+', '-', '.', '/')
+    0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8,
+    0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8, 0x04u8, 0x04u8,
+    // 0x30..0x3F ('0'-'1'=0x1A, '2'-'9'=0x0A, '<', '=', '>', '?')
+    0x1Au8, 0x1Au8, 0x0Au8, 0x0Au8, 0x0Au8, 0x0Au8, 0x0Au8, 0x0Au8,
+    0x0Au8, 0x0Au8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    // 0x40..0x4F ('@', 'A'-'F'=0x0C, 'G'-'O'=0x04)
+    0x04u8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x04u8,
+    0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    // 0x50..0x5F ('P'-'Z'=0x04, '^'=0x5E, '_'=0x5F)
+    0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8,
+    // 0x60..0x6F ('a'-'f'=0x0C, 'g'-'o'=0x04)
+    0x00u8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x0Cu8, 0x04u8,
+    0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    // 0x70..0x7F ('p'-'z'=0x04, '~'=0x7E)
+    0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8,
+    // 0x80..0x8F
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0x90..0x9F
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xA0..0xAF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xB0..0xBF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xC0..0xCF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xD0..0xDF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xE0..0xEF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0xF0..0xFF
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+/// Maps ASCII hex bytes to `0..=15` or `0xFF` if invalid.
+pub const HEX_LUT: [u8; 256] = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+/// True iff `b` is SMT-LIB 2.6 whitespace (` `, `\t`, `\n`, `\r`).
+@inline(always)
+pub fn is_ws_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_WS) != 0u8
+}
+
+/// True iff `b` is an ASCII decimal digit (`0`..`9`).
+@inline(always)
+pub fn is_digit_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_DIGIT) != 0u8
+}
+
+/// True iff `b` may start an SMT-LIB 2.6 simple symbol.
+@inline(always)
+pub fn is_symbol_start_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_SYM_START) != 0u8
+}
+
+/// True iff `b` may appear inside an SMT-LIB 2.6 simple symbol (start char or digit).
+@inline(always)
+pub fn is_symbol_char_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_SYM_CONT) != 0u8
+}
+
+/// True iff `b` is an ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`).
+@inline(always)
+pub fn is_hex_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_HEX) != 0u8
+}
+
+/// True iff `b` is an ASCII binary digit (`0` or `1`).
+@inline(always)
+pub fn is_bin_byte(b: u8) -> bool {
+    (CHAR_CLASS[b.to_u64()] & CLS_BIN) != 0u8
+}
+
+/// Decode one ASCII hex byte into `0..=15`, or `0xFF` if invalid.
+@inline(always)
+pub fn hex_nibble(b: u8) -> u8 {
+    HEX_LUT[b.to_u64()]
+}
+
+// ---------------------------------------------------------------------------
+// Token kinds
+// ---------------------------------------------------------------------------
+
+/// SMT-LIB 2.6 lexical token tag, including dedicated tags for all 38 reserved
+/// and command words for branchless O(1) parser dispatch.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokKind {
+    Eof
+    LParen
+    RParen
+    Symbol
+    QuotedSymbol
+    Keyword
+    Numeral
+    Decimal
+    Hexadecimal
+    Binary
+    StringLit
+    // Core syntax reserved words
+    KwUnderscore
+    KwExclam
+    KwAs
+    KwLet
+    KwExists
+    KwForall
+    KwMatch
+    KwPar
+    // All 30 official SMT-LIB 2.6 commands (§3.9)
+    CmdAssert
+    CmdCheckSat
+    CmdCheckSatAssuming
+    CmdDeclareConst
+    CmdDeclareDatatype
+    CmdDeclareDatatypes
+    CmdDeclareFun
+    CmdDeclareSort
+    CmdDefineFun
+    CmdDefineFunRec
+    CmdDefineFunsRec
+    CmdDefineSort
+    CmdEcho
+    CmdExit
+    CmdGetAssertions
+    CmdGetAssignment
+    CmdGetInfo
+    CmdGetModel
+    CmdGetOption
+    CmdGetProof
+    CmdGetUnsatAssumptions
+    CmdGetUnsatCore
+    CmdGetValue
+    CmdPop
+    CmdPush
+    CmdReset
+    CmdResetAssertions
+    CmdSetInfo
+    CmdSetLogic
+    CmdSetOption
+}
+
+/// One zero-copy SMT-LIB 2.6 token pointing directly into the input `[u8]` slice.
+///
+/// `span` covers the full source token (including delimiters like `|`, `"`, `:`, `#x`, `#b`),
+/// while `[val_start..val_end)` covers the un-delimited token payload.
+@derive(Copy, Eq, Hash, Show)
+pub struct Token {
+    pub kind: TokKind
+    pub span: Span
+    pub val_start: u32
+    pub val_end: u32
+    pub has_escapes: bool
+}
+
+// ---------------------------------------------------------------------------
+// Fast reserved-word & simple-symbol classification
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn bytes_eq(src: [u8], off: u64, lit: str) -> bool {
+    let n: u64 = lit.len()
+    let i: u64 = 0u64
+    while i < n {
+        if src[off + i] != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Classify a simple-symbol slice `src[start..end)` into a reserved-word [[TokKind]]
+/// or `TokKind.Symbol` in O(1) without heap allocation or hash tables.
+@inline
+pub fn classify_simple_symbol(src: [u8], start: u64, end: u64) -> TokKind {
+    let len: u64 = end - start
+    if len == 0u64 || len > 21u64 {
+        return .Symbol
+    }
+    let b0: u8 = src[start]
+    match len {
+        1u64 => {
+            if b0 == '_' { .KwUnderscore }
+            else if b0 == '!' { .KwExclam }
+            else { .Symbol }
+        },
+        2u64 => {
+            if b0 == 'a' && src[start + 1u64] == 's' { .KwAs } else { .Symbol }
+        },
+        3u64 => {
+            if b0 == 'l' && src[start + 1u64] == 'e' && src[start + 2u64] == 't' { .KwLet }
+            else if b0 == 'p' {
+                let b1: u8 = src[start + 1u64]
+                let b2: u8 = src[start + 2u64]
+                if b1 == 'a' && b2 == 'r' { .KwPar }
+                else if b1 == 'o' && b2 == 'p' { .CmdPop }
+                else { .Symbol }
+            } else { .Symbol }
+        },
+        4u64 => {
+            if b0 == 'e' {
+                if bytes_eq(src, start, "echo") { .CmdEcho }
+                else if bytes_eq(src, start, "exit") { .CmdExit }
+                else { .Symbol }
+            } else if b0 == 'p' && bytes_eq(src, start, "push") { .CmdPush }
+            else { .Symbol }
+        },
+        5u64 => {
+            if b0 == 'm' && bytes_eq(src, start, "match") { .KwMatch }
+            else if b0 == 'r' && bytes_eq(src, start, "reset") { .CmdReset }
+            else { .Symbol }
+        },
+        6u64 => {
+            if b0 == 'a' && bytes_eq(src, start, "assert") { .CmdAssert }
+            else if b0 == 'e' && bytes_eq(src, start, "exists") { .KwExists }
+            else if b0 == 'f' && bytes_eq(src, start, "forall") { .KwForall }
+            else { .Symbol }
+        },
+        8u64 => {
+            if b0 == 'g' && bytes_eq(src, start, "get-info") { .CmdGetInfo }
+            else if b0 == 's' && bytes_eq(src, start, "set-info") { .CmdSetInfo }
+            else { .Symbol }
+        },
+        9u64 => {
+            if b0 == 'c' && bytes_eq(src, start, "check-sat") { .CmdCheckSat }
+            else if b0 == 's' && bytes_eq(src, start, "set-logic") { .CmdSetLogic }
+            else if b0 == 'g' {
+                if bytes_eq(src, start, "get-model") { .CmdGetModel }
+                else if bytes_eq(src, start, "get-proof") { .CmdGetProof }
+                else if bytes_eq(src, start, "get-value") { .CmdGetValue }
+                else { .Symbol }
+            } else { .Symbol }
+        },
+        10u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "define-fun") { .CmdDefineFun }
+            else if b0 == 'g' && bytes_eq(src, start, "get-option") { .CmdGetOption }
+            else if b0 == 's' && bytes_eq(src, start, "set-option") { .CmdSetOption }
+            else { .Symbol }
+        },
+        11u64 => {
+            if b0 == 'd' {
+                if bytes_eq(src, start, "declare-fun") { .CmdDeclareFun }
+                else if bytes_eq(src, start, "define-sort") { .CmdDefineSort }
+                else { .Symbol }
+            } else { .Symbol }
+        },
+        12u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "declare-sort") { .CmdDeclareSort }
+            else { .Symbol }
+        },
+        13u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "declare-const") { .CmdDeclareConst }
+            else { .Symbol }
+        },
+        14u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "define-fun-rec") { .CmdDefineFunRec }
+            else if b0 == 'g' {
+                if bytes_eq(src, start, "get-assertions") { .CmdGetAssertions }
+                else if bytes_eq(src, start, "get-assignment") { .CmdGetAssignment }
+                else if bytes_eq(src, start, "get-unsat-core") { .CmdGetUnsatCore }
+                else { .Symbol }
+            } else { .Symbol }
+        },
+        15u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "define-funs-rec") { .CmdDefineFunsRec }
+            else { .Symbol }
+        },
+        16u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "declare-datatype") { .CmdDeclareDatatype }
+            else if b0 == 'r' && bytes_eq(src, start, "reset-assertions") { .CmdResetAssertions }
+            else { .Symbol }
+        },
+        17u64 => {
+            if b0 == 'd' && bytes_eq(src, start, "declare-datatypes") { .CmdDeclareDatatypes }
+            else { .Symbol }
+        },
+        18u64 => {
+            if b0 == 'c' && bytes_eq(src, start, "check-sat-assuming") { .CmdCheckSatAssuming }
+            else { .Symbol }
+        },
+        21u64 => {
+            if b0 == 'g' && bytes_eq(src, start, "get-unsat-assumptions") { .CmdGetUnsatAssumptions }
+            else { .Symbol }
+        },
+        _ => .Symbol,
+    }
+}
+
+/// True iff `bytes` can be emitted as an unquoted SMT-LIB 2.6 simple symbol
+/// (non-empty, starts with a non-digit symbol byte, every byte is a symbol char,
+/// and is NOT one of the 38 reserved/command words).
+pub fn is_valid_simple_symbol(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    if !is_symbol_start_byte(bytes[0u64]) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_symbol_char_byte(bytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    classify_simple_symbol(bytes, 0u64, n) == .Symbol
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy streaming Lexer
+// ---------------------------------------------------------------------------
+
+/// Stateful zero-copy SMT-LIB 2.6 lexer over a `[u8]` slice.
+///
+/// Tracks `line` and `line_start` lazily on `\n` bytes only, eliminating
+/// per-byte column increments on hot identifier/number scanning loops.
+@derive(Copy)
+pub struct Lexer {
+    priv src: [u8]
+    priv pos: u64
+    priv line: u32
+    priv line_start: u64
+}
+
+/// Create a new [[Lexer]] positioned at byte 0 (`line 1, col 1`) of `src`.
+@inline
+pub fn Lexer.new(src: [u8]) -> Lexer from { src } {
+    Lexer { src: src, pos: 0u64, line: 1u32, line_start: 0u64 }
+}
+
+/// Create a new [[Lexer]] over a UTF-8 `str`.
+@inline
+pub fn Lexer.from_str(src: str) -> Lexer from { src } {
+    Lexer { src: src, pos: 0u64, line: 1u32, line_start: 0u64 }
+}
+
+/// Current byte offset and 1-based `(line, col)` cursor position.
+@inline
+pub fn Lexer.position(lx: Lexer) -> Position {
+    Position {
+        offset: lx.pos.to_u32(),
+        line: lx.line,
+        col: (lx.pos - lx.line_start + 1u64).to_u32(),
+    }
+}
+
+/// Borrow the underlying input byte slice.
+@inline
+pub fn Lexer.source(lx: Lexer) -> [u8] from { lx } {
+    lx.src
+}
+
+/// Current byte offset in the input stream.
+@inline
+pub fn Lexer.offset(lx: Lexer) -> u64 {
+    lx.pos
+}
+
+/// Skip whitespace and `; ... \n` comments.
+@inline
+pub fn Lexer.skip_ws_and_comments(mut lx: Lexer) {
+    let src: [u8] = lx.src
+    let n: u64 = src.len()
+    let p: u64 = lx.pos
+    let line: u32 = lx.line
+    let line_start: u64 = lx.line_start
+    while p < n {
+        let b: u8 = src[p]
+        if (CHAR_CLASS[b.to_u64()] & CLS_WS) != 0u8 {
+            p += 1u64
+            if b == '\n' {
+                line += 1u32
+                line_start = p
+            }
+        } else if b == ';' {
+            p += 1u64
+            while p < n {
+                let c: u8 = src[p]
+                p += 1u64
+                if c == '\n' {
+                    line += 1u32
+                    line_start = p
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    lx.pos = p
+    lx.line = line
+    lx.line_start = line_start
+}
+
+/// Scan and return the next [[Token]], or a token with `kind == .Eof` at end of input.
+pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
+    lx.skip_ws_and_comments()
+    let src: [u8] = lx.src
+    let n: u64 = src.len()
+    let start: u64 = lx.pos
+    let start_line: u32 = lx.line
+    let start_col: u32 = (start - lx.line_start + 1u64).to_u32()
+
+    if start >= n {
+        let s32: u32 = start.to_u32()
+        return Token {
+            kind: .Eof,
+            span: Span { start: s32, end: s32, line: start_line, col: start_col },
+            val_start: s32,
+            val_end: s32,
+            has_escapes: false,
+        }
+    }
+
+    let b0: u8 = src[start]
+    let cls: u8 = CHAR_CLASS[b0.to_u64()]
+
+    // Fast path 1: Parentheses (most frequent tokens in S-expressions)
+    if b0 == '(' {
+        let end: u64 = start + 1u64
+        lx.pos = end
+        let s32: u32 = start.to_u32()
+        let e32: u32 = end.to_u32()
+        return Token {
+            kind: .LParen,
+            span: Span { start: s32, end: e32, line: start_line, col: start_col },
+            val_start: s32,
+            val_end: e32,
+            has_escapes: false,
+        }
+    }
+    if b0 == ')' {
+        let end: u64 = start + 1u64
+        lx.pos = end
+        let s32: u32 = start.to_u32()
+        let e32: u32 = end.to_u32()
+        return Token {
+            kind: .RParen,
+            span: Span { start: s32, end: e32, line: start_line, col: start_col },
+            val_start: s32,
+            val_end: e32,
+            has_escapes: false,
+        }
+    }
+
+    // Fast path 2: Simple symbol or reserved/command word
+    if (cls & CLS_SYM_START) != 0u8 {
+        let p: u64 = start + 1u64
+        while p < n && (CHAR_CLASS[src[p].to_u64()] & CLS_SYM_CONT) != 0u8 {
+            p += 1u64
+        }
+        lx.pos = p
+        let kind: TokKind = classify_simple_symbol(src, start, p)
+        let s32: u32 = start.to_u32()
+        let e32: u32 = p.to_u32()
+        return Token {
+            kind: kind,
+            span: Span { start: s32, end: e32, line: start_line, col: start_col },
+            val_start: s32,
+            val_end: e32,
+            has_escapes: false,
+        }
+    }
+
+    // Fast path 3: Numeral or Decimal
+    if (cls & CLS_DIGIT) != 0u8 {
+        let p: u64 = start + 1u64
+        while p < n && (CHAR_CLASS[src[p].to_u64()] & CLS_DIGIT) != 0u8 {
+            p += 1u64
+        }
+        if p - start > 1u64 && b0 == '0' {
+            lx.pos = p
+            fail ParseError.new(
+                .InvalidNumeral,
+                Span { start: start.to_u32(), end: p.to_u32(), line: start_line, col: start_col },
+            )
+        }
+        if p < n && src[p] == '.' {
+            let frac_start: u64 = p + 1u64
+            let q: u64 = frac_start
+            while q < n && (CHAR_CLASS[src[q].to_u64()] & CLS_DIGIT) != 0u8 {
+                q += 1u64
+            }
+            if q == frac_start {
+                lx.pos = frac_start
+                fail ParseError.new(
+                    .InvalidDecimal,
+                    Span { start: start.to_u32(), end: frac_start.to_u32(), line: start_line, col: start_col },
+                )
+            }
+            lx.pos = q
+            let s32: u32 = start.to_u32()
+            let e32: u32 = q.to_u32()
+            return Token {
+                kind: .Decimal,
+                span: Span { start: s32, end: e32, line: start_line, col: start_col },
+                val_start: s32,
+                val_end: e32,
+                has_escapes: false,
+            }
+        }
+        lx.pos = p
+        let s32: u32 = start.to_u32()
+        let e32: u32 = p.to_u32()
+        return Token {
+            kind: .Numeral,
+            span: Span { start: s32, end: e32, line: start_line, col: start_col },
+            val_start: s32,
+            val_end: e32,
+            has_escapes: false,
+        }
+    }
+
+    // Keywords: `:<simple_symbol>`
+    if b0 == ':' {
+        let val_start: u64 = start + 1u64
+        let p: u64 = val_start
+        while p < n && (CHAR_CLASS[src[p].to_u64()] & CLS_SYM_CONT) != 0u8 {
+            p += 1u64
+        }
+        if p == val_start {
+            lx.pos = val_start
+            fail ParseError.new(
+                .InvalidKeyword,
+                Span { start: start.to_u32(), end: val_start.to_u32(), line: start_line, col: start_col },
+            )
+        }
+        lx.pos = p
+        return Token {
+            kind: .Keyword,
+            span: Span { start: start.to_u32(), end: p.to_u32(), line: start_line, col: start_col },
+            val_start: val_start.to_u32(),
+            val_end: p.to_u32(),
+            has_escapes: false,
+        }
+    }
+
+    // Binary `#b[01]+` and Hexadecimal `#x[0-9a-fA-F]+`
+    if b0 == '#' {
+        if start + 1u64 >= n {
+            lx.pos = n
+            fail ParseError.new(
+                .InvalidHashLiteral,
+                Span { start: start.to_u32(), end: n.to_u32(), line: start_line, col: start_col },
+            )
+        }
+        let tag: u8 = src[start + 1u64]
+        let val_start: u64 = start + 2u64
+        if tag == 'x' {
+            let p: u64 = val_start
+            while p < n && (CHAR_CLASS[src[p].to_u64()] & CLS_HEX) != 0u8 {
+                p += 1u64
+            }
+            if p == val_start {
+                lx.pos = val_start
+                fail ParseError.new(
+                    .InvalidHashLiteral,
+                    Span { start: start.to_u32(), end: val_start.to_u32(), line: start_line, col: start_col },
+                )
+            }
+            lx.pos = p
+            return Token {
+                kind: .Hexadecimal,
+                span: Span { start: start.to_u32(), end: p.to_u32(), line: start_line, col: start_col },
+                val_start: val_start.to_u32(),
+                val_end: p.to_u32(),
+                has_escapes: false,
+            }
+        }
+        if tag == 'b' {
+            let p: u64 = val_start
+            while p < n && (CHAR_CLASS[src[p].to_u64()] & CLS_BIN) != 0u8 {
+                p += 1u64
+            }
+            if p == val_start {
+                lx.pos = val_start
+                fail ParseError.new(
+                    .InvalidHashLiteral,
+                    Span { start: start.to_u32(), end: val_start.to_u32(), line: start_line, col: start_col },
+                )
+            }
+            lx.pos = p
+            return Token {
+                kind: .Binary,
+                span: Span { start: start.to_u32(), end: p.to_u32(), line: start_line, col: start_col },
+                val_start: val_start.to_u32(),
+                val_end: p.to_u32(),
+                has_escapes: false,
+            }
+        }
+        lx.pos = val_start
+        fail ParseError.new(
+            .InvalidHashLiteral,
+            Span { start: start.to_u32(), end: val_start.to_u32(), line: start_line, col: start_col },
+        )
+    }
+
+    // Quoted symbol `|...|` (forbids `|` and `\`, allows newlines & UTF-8)
+    if b0 == '|' {
+        let val_start: u64 = start + 1u64
+        let p: u64 = val_start
+        let line: u32 = lx.line
+        let line_start: u64 = lx.line_start
+        let non_ascii: bool = false
+        while p < n {
+            let c: u8 = src[p]
+            if c == '|' {
+                let end: u64 = p + 1u64
+                lx.pos = end
+                lx.line = line
+                lx.line_start = line_start
+                if non_ascii {
+                    let ok: Result<(), std.Malformed> = try std.bytes.validate_utf8(src[val_start..p])
+                    if ok.is_err() {
+                        fail ParseError.new(
+                            .InvalidUtf8,
+                            Span { start: start.to_u32(), end: end.to_u32(), line: start_line, col: start_col },
+                        )
+                    }
+                }
+                return Token {
+                    kind: .QuotedSymbol,
+                    span: Span { start: start.to_u32(), end: end.to_u32(), line: start_line, col: start_col },
+                    val_start: val_start.to_u32(),
+                    val_end: p.to_u32(),
+                    has_escapes: false,
+                }
+            }
+            if c == '\\' {
+                lx.pos = p + 1u64
+                lx.line = line
+                lx.line_start = line_start
+                fail ParseError.new(
+                    .InvalidQuotedSymbol,
+                    Span { start: p.to_u32(), end: (p + 1u64).to_u32(), line: line, col: (p - line_start + 1u64).to_u32() },
+                )
+            }
+            if c == '\n' {
+                line += 1u32
+                line_start = p + 1u64
+            } else if c >= 0x80u8 {
+                non_ascii = true
+            }
+            p += 1u64
+        }
+        lx.pos = n
+        lx.line = line
+        lx.line_start = line_start
+        fail ParseError.new(
+            .UnterminatedQuotedSymbol,
+            Span { start: start.to_u32(), end: n.to_u32(), line: start_line, col: start_col },
+        )
+    }
+
+    // String literal `"..."` with `""` escape sequence
+    if b0 == '"' {
+        let val_start: u64 = start + 1u64
+        let p: u64 = val_start
+        let line: u32 = lx.line
+        let line_start: u64 = lx.line_start
+        let has_escapes: bool = false
+        let non_ascii: bool = false
+        while p < n {
+            let c: u8 = src[p]
+            if c == '"' {
+                if p + 1u64 < n && src[p + 1u64] == '"' {
+                    has_escapes = true
+                    p += 2u64
+                    continue
+                }
+                let end: u64 = p + 1u64
+                lx.pos = end
+                lx.line = line
+                lx.line_start = line_start
+                if non_ascii {
+                    let ok: Result<(), std.Malformed> = try std.bytes.validate_utf8(src[val_start..p])
+                    if ok.is_err() {
+                        fail ParseError.new(
+                            .InvalidUtf8,
+                            Span { start: start.to_u32(), end: end.to_u32(), line: start_line, col: start_col },
+                        )
+                    }
+                }
+                return Token {
+                    kind: .StringLit,
+                    span: Span { start: start.to_u32(), end: end.to_u32(), line: start_line, col: start_col },
+                    val_start: val_start.to_u32(),
+                    val_end: p.to_u32(),
+                    has_escapes: has_escapes,
+                }
+            }
+            if c == '\n' {
+                line += 1u32
+                line_start = p + 1u64
+            } else if c >= 0x80u8 {
+                non_ascii = true
+            }
+            p += 1u64
+        }
+        lx.pos = n
+        lx.line = line
+        lx.line_start = line_start
+        fail ParseError.new(
+            .UnterminatedString,
+            Span { start: start.to_u32(), end: n.to_u32(), line: start_line, col: start_col },
+        )
+    }
+
+    // Any other byte is invalid outside strings/quoted symbols/comments
+    lx.pos = start + 1u64
+    fail ParseError.new(
+        .UnexpectedByte,
+        Span { start: start.to_u32(), end: (start + 1u64).to_u32(), line: start_line, col: start_col },
+    )
+}
+
+/// Tokenize an entire byte slice into a `Vec<Token>` (excluding the trailing `Eof`).
+pub fn tokenize(src: [u8]) -> Vec<Token> fails { ParseError } {
+    if src.len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    let lx: Lexer = Lexer.new(src)
+    let out: Vec<Token> = Vec.with_capacity<Token>(src.len() / 4u64 + 8u64)
+    loop {
+        let tok: Token = lx.next_token()?
+        if tok.kind == .Eof {
+            break
+        }
+        out.push(tok)
+    }
+    out
+}

@@ -1,0 +1,1321 @@
+/// Recursive-descent LL(1) parser and command-at-a-time [[CommandStream]] for
+/// the complete SMT-LIB 2.6 language specification (§3.1–§3.9).
+///
+/// Features:
+/// - All 30 official SMT-LIB 2.6 commands, all 8 term forms, simple &
+///   parameterized sorts, indexed & qualified identifiers, S-expressions,
+///   attributes, algebraic datatypes (`declare-datatype` / `declare-datatypes`),
+///   and recursive function blocks (`define-fun-rec` / `define-funs-rec`).
+/// - Configurable recursion depth guard (`ParserConfig.max_depth`, default 256)
+///   preventing stack exhaustion on adversarial inputs.
+/// - Zero per-node heap allocations when reusing an [[AstArena]] via
+///   [[CommandStream.next_into]] or [[parse_script_into]].
+namespace smtlib2
+
+/// Default maximum nesting depth for terms, sorts, and S-expressions.
+pub const DEFAULT_MAX_DEPTH: u32 = 256u32
+
+/// Parser configuration parameters.
+@derive(Copy, Eq, Hash, Show)
+pub struct ParserConfig {
+    /// Maximum allowed recursion depth for nested terms, sorts, and S-expressions.
+    pub max_depth: u32 = DEFAULT_MAX_DEPTH
+}
+
+/// Default parser configuration (`max_depth: 256`).
+@inline(always)
+pub fn ParserConfig.default() -> ParserConfig {
+    ParserConfig { max_depth: DEFAULT_MAX_DEPTH }
+}
+
+// ---------------------------------------------------------------------------
+// Internal LL(1) parser state
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    priv lx: Lexer
+    priv peeked: Token
+    priv has_peek: bool
+    priv max_depth: u32
+}
+
+@inline
+priv fn Parser.new(src: [u8], cfg: ParserConfig) -> Parser from { src } {
+    let empty_tok: Token = Token {
+        kind: .Eof,
+        span: Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 },
+        val_start: 0u32,
+        val_end: 0u32,
+        has_escapes: false,
+    }
+    Parser {
+        lx: Lexer.new(src),
+        peeked: empty_tok,
+        has_peek: false,
+        max_depth: if cfg.max_depth == 0u32 { 1u32 } else { cfg.max_depth },
+    }
+}
+
+@inline(always)
+priv fn Parser.peek(mut p: Parser) -> Token fails { ParseError } {
+    if !p.has_peek {
+        p.peeked = p.lx.next_token()?
+        p.has_peek = true
+    }
+    p.peeked
+}
+
+@inline(always)
+priv fn Parser.next(mut p: Parser) -> Token fails { ParseError } {
+    if p.has_peek {
+        p.has_peek = false
+        p.peeked
+    } else {
+        p.lx.next_token()?
+    }
+}
+
+@inline(always)
+priv fn Parser.expect_lparen(mut p: Parser) -> Token fails { ParseError } {
+    let tok: Token = p.next()?
+    if tok.kind != .LParen {
+        if tok.kind == .Eof {
+            fail ParseError.new(.UnexpectedEof, tok.span)
+        }
+        fail ParseError.new(.ExpectedLParen, tok.span)
+    }
+    tok
+}
+
+@inline(always)
+priv fn Parser.expect_rparen(mut p: Parser) -> Token fails { ParseError } {
+    let tok: Token = p.next()?
+    if tok.kind != .RParen {
+        if tok.kind == .Eof {
+            fail ParseError.new(.UnexpectedEof, tok.span)
+        }
+        fail ParseError.new(.ExpectedRParen, tok.span)
+    }
+    tok
+}
+
+@inline(always)
+priv fn tok_text(tok: Token) -> TextRef {
+    TextRef {
+        off: tok.val_start,
+        len: tok.val_end - tok.val_start,
+        from_pool: false,
+        quoted: tok.kind == .QuotedSymbol,
+    }
+}
+
+@inline(always)
+priv fn tok_string_text(src: [u8], tok: Token, mut arena: AstArena) -> TextRef {
+    if tok.has_escapes {
+        arena.intern_unescaped_string(src, tok.val_start, tok.val_end)
+    } else {
+        TextRef {
+            off: tok.val_start,
+            len: tok.val_end - tok.val_start,
+            from_pool: false,
+            quoted: false,
+        }
+    }
+}
+
+@inline(always)
+priv fn Parser.expect_symbol(mut p: Parser) -> TextRef fails { ParseError } {
+    let tok: Token = p.next()?
+    match tok.kind {
+        .Symbol | .QuotedSymbol => tok_text(tok),
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedSymbol, tok.span),
+    }
+}
+
+@inline(always)
+priv fn Parser.expect_keyword(mut p: Parser) -> TextRef fails { ParseError } {
+    let tok: Token = p.next()?
+    match tok.kind {
+        .Keyword => tok_text(tok),
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedKeyword, tok.span),
+    }
+}
+
+@inline(always)
+priv fn Parser.expect_numeral(mut p: Parser) -> TextRef fails { ParseError } {
+    let tok: Token = p.next()?
+    match tok.kind {
+        .Numeral => tok_text(tok),
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedNumeral, tok.span),
+    }
+}
+
+@inline(always)
+priv fn Parser.expect_string(mut p: Parser, mut arena: AstArena) -> TextRef fails { ParseError } {
+    let tok: Token = p.next()?
+    match tok.kind {
+        .StringLit => tok_string_text(p.lx.source(), tok, mut arena),
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedString, tok.span),
+    }
+}
+
+@inline(always)
+priv fn try_token_constant(src: [u8], tok: Token, mut arena: AstArena) -> Option<Constant> {
+    match tok.kind {
+        .Numeral => .Some(Constant { kind: .Numeral, text: tok_text(tok) }),
+        .Decimal => .Some(Constant { kind: .Decimal, text: tok_text(tok) }),
+        .Hexadecimal => .Some(Constant { kind: .Hexadecimal, text: tok_text(tok) }),
+        .Binary => .Some(Constant { kind: .Binary, text: tok_text(tok) }),
+        .StringLit => .Some(Constant { kind: .StringLit, text: tok_string_text(src, tok, mut arena) }),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scratch-stack commit helpers (zero per-node Vec allocation)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn commit_terms(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.term_lists.len().to_u32()
+    let end: u64 = arena.scratch_terms.len()
+    let i: u64 = mark
+    while i < end {
+        arena.term_lists.push(arena.scratch_terms[i])
+        i += 1u64
+    }
+    arena.scratch_terms.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_sorts(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.sort_lists.len().to_u32()
+    let end: u64 = arena.scratch_sorts.len()
+    let i: u64 = mark
+    while i < end {
+        arena.sort_lists.push(arena.scratch_sorts[i])
+        i += 1u64
+    }
+    arena.scratch_sorts.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_sexprs(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.sexpr_lists.len().to_u32()
+    let end: u64 = arena.scratch_sexprs.len()
+    let i: u64 = mark
+    while i < end {
+        arena.sexpr_lists.push(arena.scratch_sexprs[i])
+        i += 1u64
+    }
+    arena.scratch_sexprs.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_indices(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.indices.len().to_u32()
+    let end: u64 = arena.scratch_indices.len()
+    let i: u64 = mark
+    while i < end {
+        arena.indices.push(arena.scratch_indices[i])
+        i += 1u64
+    }
+    arena.scratch_indices.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_symbols(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.symbol_lists.len().to_u32()
+    let end: u64 = arena.scratch_symbols.len()
+    let i: u64 = mark
+    while i < end {
+        arena.symbol_lists.push(arena.scratch_symbols[i])
+        i += 1u64
+    }
+    arena.scratch_symbols.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_attrs(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.attributes.len().to_u32()
+    let end: u64 = arena.scratch_attrs.len()
+    let i: u64 = mark
+    while i < end {
+        arena.attributes.push(arena.scratch_attrs[i])
+        i += 1u64
+    }
+    arena.scratch_attrs.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_bindings(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.var_bindings.len().to_u32()
+    let end: u64 = arena.scratch_bindings.len()
+    let i: u64 = mark
+    while i < end {
+        arena.var_bindings.push(arena.scratch_bindings[i])
+        i += 1u64
+    }
+    arena.scratch_bindings.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_sorted_vars(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.sorted_vars.len().to_u32()
+    let end: u64 = arena.scratch_sorted_vars.len()
+    let i: u64 = mark
+    while i < end {
+        arena.sorted_vars.push(arena.scratch_sorted_vars[i])
+        i += 1u64
+    }
+    arena.scratch_sorted_vars.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_match_cases(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.match_cases.len().to_u32()
+    let end: u64 = arena.scratch_match_cases.len()
+    let i: u64 = mark
+    while i < end {
+        arena.match_cases.push(arena.scratch_match_cases[i])
+        i += 1u64
+    }
+    arena.scratch_match_cases.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_selectors(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.selectors.len().to_u32()
+    let end: u64 = arena.scratch_selectors.len()
+    let i: u64 = mark
+    while i < end {
+        arena.selectors.push(arena.scratch_selectors[i])
+        i += 1u64
+    }
+    arena.scratch_selectors.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+@inline
+priv fn commit_constructors(mut arena: AstArena, mark: u64) -> Range {
+    let start: u32 = arena.constructors.len().to_u32()
+    let end: u64 = arena.scratch_constructors.len()
+    let i: u64 = mark
+    while i < end {
+        arena.constructors.push(arena.scratch_constructors[i])
+        i += 1u64
+    }
+    arena.scratch_constructors.truncate(mark)
+    Range { start: start, len: (end - mark).to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// Grammar productions
+// ---------------------------------------------------------------------------
+
+/// Parse the tail of an indexed identifier after `(` and `_`: `<symbol> <index>+ )`.
+priv fn Parser.parse_indexed_ident_tail(mut p: Parser, mut arena: AstArena) -> IdentId fails { ParseError } {
+    let sym: TextRef = p.expect_symbol()?
+    let mark: u64 = arena.scratch_indices.len()
+    loop {
+        let pk: Token = p.peek()?
+        if pk.kind == .RParen {
+            let _ = p.next()?
+            break
+        }
+        let tok: Token = p.next()?
+        match tok.kind {
+            .Numeral => arena.scratch_indices.push(.Numeral(tok_text(tok))),
+            .Symbol | .QuotedSymbol => arena.scratch_indices.push(.Symbol(tok_text(tok))),
+            .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+            _ => fail ParseError.new(.ExpectedIndex, tok.span),
+        }
+    }
+    if arena.scratch_indices.len() == mark {
+        fail ParseError.new(.ExpectedNonEmptyList, p.lx.position_span())
+    }
+    let indices: Range = commit_indices(mut arena, mark)
+    arena.push_ident(.Indexed { symbol: sym, indices: indices })
+}
+
+@inline(always)
+priv fn Lexer.position_span(lx: Lexer) -> Span {
+    let pos: Position = lx.position()
+    Span { start: pos.offset, end: pos.offset, line: pos.line, col: pos.col }
+}
+
+/// Parse `<identifier> ::= <symbol> | ( _ <symbol> <index>+ )`.
+priv fn Parser.parse_identifier(mut p: Parser, mut arena: AstArena) -> IdentId fails { ParseError } {
+    let tok: Token = p.next()?
+    match tok.kind {
+        .Symbol | .QuotedSymbol => arena.push_ident(.Simple { symbol: tok_text(tok) }),
+        .LParen => {
+            let kw: Token = p.next()?
+            if kw.kind != .KwUnderscore {
+                if kw.kind == .Eof {
+                    fail ParseError.new(.UnexpectedEof, kw.span)
+                }
+                fail ParseError.new(.ExpectedQualIdentifier, kw.span)
+            }
+            p.parse_indexed_ident_tail(mut arena)?
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedSymbol, tok.span),
+    }
+}
+
+/// Parse `<sort> ::= <identifier> | ( <identifier> <sort>+ )`.
+priv fn Parser.parse_sort(mut p: Parser, mut arena: AstArena, depth: u32) -> SortId fails { ParseError } {
+    let tok: Token = p.next()?
+    if depth >= p.max_depth {
+        fail ParseError.new(.MaxDepthExceeded, tok.span)
+    }
+    match tok.kind {
+        .Symbol | .QuotedSymbol => {
+            let id: IdentId = arena.push_ident(.Simple { symbol: tok_text(tok) })
+            arena.push_sort(.Simple { ident: id })
+        },
+        .LParen => {
+            let head: Token = p.next()?
+            match head.kind {
+                .KwUnderscore => {
+                    let id: IdentId = p.parse_indexed_ident_tail(mut arena)?
+                    arena.push_sort(.Simple { ident: id })
+                },
+                .Symbol | .QuotedSymbol => {
+                    let id: IdentId = arena.push_ident(.Simple { symbol: tok_text(head) })
+                    p.parse_parameterized_sort_tail(mut arena, id, depth)?
+                },
+                .LParen => {
+                    let kw: Token = p.next()?
+                    if kw.kind != .KwUnderscore {
+                        if kw.kind == .Eof {
+                            fail ParseError.new(.UnexpectedEof, kw.span)
+                        }
+                        fail ParseError.new(.ExpectedSort, kw.span)
+                    }
+                    let id: IdentId = p.parse_indexed_ident_tail(mut arena)?
+                    p.parse_parameterized_sort_tail(mut arena, id, depth)?
+                },
+                .Eof => fail ParseError.new(.UnexpectedEof, head.span),
+                _ => fail ParseError.new(.ExpectedSort, head.span),
+            }
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedSort, tok.span),
+    }
+}
+
+priv fn Parser.parse_parameterized_sort_tail(
+    mut p: Parser,
+    mut arena: AstArena,
+    id: IdentId,
+    depth: u32,
+) -> SortId fails { ParseError } {
+    let mark: u64 = arena.scratch_sorts.len()
+    loop {
+        let pk: Token = p.peek()?
+        if pk.kind == .RParen {
+            let _ = p.next()?
+            break
+        }
+        let s: SortId = p.parse_sort(mut arena, depth + 1u32)?
+        arena.scratch_sorts.push(s)
+    }
+    if arena.scratch_sorts.len() == mark {
+        fail ParseError.new(.ExpectedNonEmptyList, p.lx.position_span())
+    }
+    let params: Range = commit_sorts(mut arena, mark)
+    arena.push_sort(.Parameterized { ident: id, params: params })
+}
+
+/// Parse `<s_expr> ::= <spec_constant> | <symbol> | <keyword> | ( <s_expr>* )`.
+priv fn Parser.parse_sexpr(mut p: Parser, mut arena: AstArena, depth: u32) -> SExprId fails { ParseError } {
+    let tok: Token = p.next()?
+    if depth >= p.max_depth {
+        fail ParseError.new(.MaxDepthExceeded, tok.span)
+    }
+    match try_token_constant(p.lx.source(), tok, mut arena) {
+        .Some(c) => return arena.push_sexpr(.Constant(c)),
+        .None => (),
+    }
+    match tok.kind {
+        .Symbol | .QuotedSymbol => arena.push_sexpr(.Symbol(tok_text(tok))),
+        .Keyword => arena.push_sexpr(.Keyword(tok_text(tok))),
+        .LParen => {
+            let mark: u64 = arena.scratch_sexprs.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let item: SExprId = p.parse_sexpr(mut arena, depth + 1u32)?
+                arena.scratch_sexprs.push(item)
+            }
+            let items: Range = commit_sexprs(mut arena, mark)
+            arena.push_sexpr(.List(items))
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedSExpr, tok.span),
+    }
+}
+
+/// Parse optional `<attribute_value>` after a `<keyword>`.
+priv fn Parser.parse_attribute_value(
+    mut p: Parser,
+    mut arena: AstArena,
+    depth: u32,
+) -> AttributeValue fails { ParseError } {
+    let pk: Token = p.peek()?
+    match pk.kind {
+        .Keyword | .RParen => return .None,
+        .Eof => fail ParseError.new(.UnexpectedEof, pk.span),
+        _ => (),
+    }
+    let tok: Token = p.next()?
+    match try_token_constant(p.lx.source(), tok, mut arena) {
+        .Some(c) => return .Constant(c),
+        .None => (),
+    }
+    match tok.kind {
+        .Symbol | .QuotedSymbol => .Symbol(tok_text(tok)),
+        .LParen => {
+            if depth >= p.max_depth {
+                fail ParseError.new(.MaxDepthExceeded, tok.span)
+            }
+            let mark: u64 = arena.scratch_sexprs.len()
+            loop {
+                let next_pk: Token = p.peek()?
+                if next_pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let item: SExprId = p.parse_sexpr(mut arena, depth + 1u32)?
+                arena.scratch_sexprs.push(item)
+            }
+            let items: Range = commit_sexprs(mut arena, mark)
+            .SExprs(items)
+        },
+        _ => fail ParseError.new(.ExpectedAttributeValue, tok.span),
+    }
+}
+
+/// Parse `( <sorted_var>* )` (zero or more) or `( <sorted_var>+ )` (when `require_non_empty`).
+priv fn Parser.parse_sorted_vars(
+    mut p: Parser,
+    mut arena: AstArena,
+    require_non_empty: bool,
+    depth: u32,
+) -> Range fails { ParseError } {
+    let lp: Token = p.expect_lparen()?
+    let mark: u64 = arena.scratch_sorted_vars.len()
+    loop {
+        let pk: Token = p.peek()?
+        if pk.kind == .RParen {
+            let _ = p.next()?
+            break
+        }
+        let _ = p.expect_lparen()?
+        let sym: TextRef = p.expect_symbol()?
+        let sort: SortId = p.parse_sort(mut arena, depth + 1u32)?
+        let _ = p.expect_rparen()?
+        arena.scratch_sorted_vars.push(SortedVar { symbol: sym, sort: sort })
+    }
+    if require_non_empty && arena.scratch_sorted_vars.len() == mark {
+        fail ParseError.new(.ExpectedNonEmptyList, lp.span)
+    }
+    commit_sorted_vars(mut arena, mark)
+}
+
+/// Parse a parenthesized `<qual_identifier>` after its opening `(` has already been consumed:
+/// `_ <symbol> <index>+ )` or `as <identifier> <sort> )`.
+priv fn Parser.parse_paren_qual_id_tail(
+    mut p: Parser,
+    mut arena: AstArena,
+    depth: u32,
+) -> QualIdId fails { ParseError } {
+    let head: Token = p.next()?
+    match head.kind {
+        .KwUnderscore => {
+            let id: IdentId = p.parse_indexed_ident_tail(mut arena)?
+            arena.push_qual_id(.Simple { ident: id })
+        },
+        .KwAs => {
+            let id: IdentId = p.parse_identifier(mut arena)?
+            let sort: SortId = p.parse_sort(mut arena, depth + 1u32)?
+            let _ = p.expect_rparen()?
+            arena.push_qual_id(.Sorted { ident: id, sort: sort })
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, head.span),
+        _ => fail ParseError.new(.ExpectedQualIdentifier, head.span),
+    }
+}
+
+/// Parse the argument list `<term>+ )` of a function application after its callee `qual_id`.
+priv fn Parser.parse_application_tail(
+    mut p: Parser,
+    mut arena: AstArena,
+    qual_id: QualIdId,
+    open_span: Span,
+    depth: u32,
+) -> TermId fails { ParseError } {
+    let mark: u64 = arena.scratch_terms.len()
+    loop {
+        let pk: Token = p.peek()?
+        if pk.kind == .RParen {
+            let _ = p.next()?
+            break
+        }
+        let arg: TermId = p.parse_term(mut arena, depth + 1u32)?
+        arena.scratch_terms.push(arg)
+    }
+    if arena.scratch_terms.len() == mark {
+        fail ParseError.new(.ExpectedNonEmptyList, open_span)
+    }
+    let args: Range = commit_terms(mut arena, mark)
+    arena.push_term(.Application { qual_id: qual_id, args: args })
+}
+
+/// Parse `<term>` (all 8 SMT-LIB 2.6 §3.6 term productions).
+priv fn Parser.parse_term(mut p: Parser, mut arena: AstArena, depth: u32) -> TermId fails { ParseError } {
+    let tok: Token = p.next()?
+    if depth >= p.max_depth {
+        fail ParseError.new(.MaxDepthExceeded, tok.span)
+    }
+    match try_token_constant(p.lx.source(), tok, mut arena) {
+        .Some(c) => return arena.push_term(.Constant(c)),
+        .None => (),
+    }
+    match tok.kind {
+        .Symbol | .QuotedSymbol => {
+            let id: IdentId = arena.push_ident(.Simple { symbol: tok_text(tok) })
+            let qid: QualIdId = arena.push_qual_id(.Simple { ident: id })
+            arena.push_term(.QualId(qid))
+        },
+        .LParen => {
+            let head: Token = p.next()?
+            match head.kind {
+                // Indexed identifier term `(_ sym idx+)`
+                .KwUnderscore => {
+                    let id: IdentId = p.parse_indexed_ident_tail(mut arena)?
+                    let qid: QualIdId = arena.push_qual_id(.Simple { ident: id })
+                    arena.push_term(.QualId(qid))
+                },
+                // Sorted qualified identifier term `(as id sort)`
+                .KwAs => {
+                    let id: IdentId = p.parse_identifier(mut arena)?
+                    let sort: SortId = p.parse_sort(mut arena, depth + 1u32)?
+                    let _ = p.expect_rparen()?
+                    let qid: QualIdId = arena.push_qual_id(.Sorted { ident: id, sort: sort })
+                    arena.push_term(.QualId(qid))
+                },
+                // `(let ((sym term)+) term)`
+                .KwLet => {
+                    let lp: Token = p.expect_lparen()?
+                    let mark: u64 = arena.scratch_bindings.len()
+                    loop {
+                        let pk: Token = p.peek()?
+                        if pk.kind == .RParen {
+                            let _ = p.next()?
+                            break
+                        }
+                        let _ = p.expect_lparen()?
+                        let sym: TextRef = p.expect_symbol()?
+                        let val: TermId = p.parse_term(mut arena, depth + 1u32)?
+                        let _ = p.expect_rparen()?
+                        arena.scratch_bindings.push(VarBinding { symbol: sym, term: val })
+                    }
+                    if arena.scratch_bindings.len() == mark {
+                        fail ParseError.new(.ExpectedNonEmptyList, lp.span)
+                    }
+                    let bindings: Range = commit_bindings(mut arena, mark)
+                    let body: TermId = p.parse_term(mut arena, depth + 1u32)?
+                    let _ = p.expect_rparen()?
+                    arena.push_term(.Let { bindings: bindings, body: body })
+                },
+                // `(forall ((sym sort)+) term)`
+                .KwForall => {
+                    let vars: Range = p.parse_sorted_vars(mut arena, true, depth)?
+                    let body: TermId = p.parse_term(mut arena, depth + 1u32)?
+                    let _ = p.expect_rparen()?
+                    arena.push_term(.Forall { vars: vars, body: body })
+                },
+                // `(exists ((sym sort)+) term)`
+                .KwExists => {
+                    let vars: Range = p.parse_sorted_vars(mut arena, true, depth)?
+                    let body: TermId = p.parse_term(mut arena, depth + 1u32)?
+                    let _ = p.expect_rparen()?
+                    arena.push_term(.Exists { vars: vars, body: body })
+                },
+                // `(match term ((pattern term)+))`
+                .KwMatch => {
+                    let scrutinee: TermId = p.parse_term(mut arena, depth + 1u32)?
+                    let lp: Token = p.expect_lparen()?
+                    let mark_cases: u64 = arena.scratch_match_cases.len()
+                    loop {
+                        let pk: Token = p.peek()?
+                        if pk.kind == .RParen {
+                            let _ = p.next()?
+                            break
+                        }
+                        let _ = p.expect_lparen()?
+                        let mark_pat: u64 = arena.scratch_symbols.len()
+                        let pat_pk: Token = p.peek()?
+                        if pat_pk.kind == .LParen {
+                            let pat_lp: Token = p.next()?
+                            loop {
+                                let spk: Token = p.peek()?
+                                if spk.kind == .RParen {
+                                    let _ = p.next()?
+                                    break
+                                }
+                                let psym: TextRef = p.expect_symbol()?
+                                arena.scratch_symbols.push(psym)
+                            }
+                            if arena.scratch_symbols.len() == mark_pat {
+                                fail ParseError.new(.ExpectedNonEmptyList, pat_lp.span)
+                            }
+                        } else {
+                            let psym: TextRef = p.expect_symbol()?
+                            arena.scratch_symbols.push(psym)
+                        }
+                        let pattern: Range = commit_symbols(mut arena, mark_pat)
+                        let rhs: TermId = p.parse_term(mut arena, depth + 1u32)?
+                        let _ = p.expect_rparen()?
+                        arena.scratch_match_cases.push(MatchCase { pattern: pattern, term: rhs })
+                    }
+                    if arena.scratch_match_cases.len() == mark_cases {
+                        fail ParseError.new(.ExpectedNonEmptyList, lp.span)
+                    }
+                    let cases: Range = commit_match_cases(mut arena, mark_cases)
+                    let _ = p.expect_rparen()?
+                    arena.push_term(.Match { scrutinee: scrutinee, cases: cases })
+                },
+                // `(! term attribute+)`
+                .KwExclam => {
+                    let inner: TermId = p.parse_term(mut arena, depth + 1u32)?
+                    let mark: u64 = arena.scratch_attrs.len()
+                    loop {
+                        let pk: Token = p.peek()?
+                        if pk.kind == .RParen {
+                            let _ = p.next()?
+                            break
+                        }
+                        let kw: TextRef = p.expect_keyword()?
+                        let val: AttributeValue = p.parse_attribute_value(mut arena, depth + 1u32)?
+                        arena.scratch_attrs.push(Attribute { keyword: kw, value: val })
+                    }
+                    if arena.scratch_attrs.len() == mark {
+                        fail ParseError.new(.ExpectedNonEmptyList, head.span)
+                    }
+                    let attrs: Range = commit_attrs(mut arena, mark)
+                    arena.push_term(.Attributes { term: inner, attrs: attrs })
+                },
+                // Application with simple identifier callee `(f arg+)`
+                .Symbol | .QuotedSymbol => {
+                    let id: IdentId = arena.push_ident(.Simple { symbol: tok_text(head) })
+                    let qid: QualIdId = arena.push_qual_id(.Simple { ident: id })
+                    p.parse_application_tail(mut arena, qid, tok.span, depth)?
+                },
+                // Application with indexed or sorted callee `((_ ...) arg+)` / `((as ...) arg+)`
+                .LParen => {
+                    let qid: QualIdId = p.parse_paren_qual_id_tail(mut arena, depth)?
+                    p.parse_application_tail(mut arena, qid, tok.span, depth)?
+                },
+                .Eof => fail ParseError.new(.UnexpectedEof, head.span),
+                _ => fail ParseError.new(.ExpectedTerm, head.span),
+            }
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span),
+        _ => fail ParseError.new(.ExpectedTerm, tok.span),
+    }
+}
+
+/// Parse `<constructor_dec> ::= ( <symbol> <selector_dec>* )`.
+priv fn Parser.parse_constructor_dec(
+    mut p: Parser,
+    mut arena: AstArena,
+    depth: u32,
+) -> ConstructorDec fails { ParseError } {
+    let _ = p.expect_lparen()?
+    let sym: TextRef = p.expect_symbol()?
+    let mark: u64 = arena.scratch_selectors.len()
+    loop {
+        let pk: Token = p.peek()?
+        if pk.kind == .RParen {
+            let _ = p.next()?
+            break
+        }
+        let _ = p.expect_lparen()?
+        let sel_sym: TextRef = p.expect_symbol()?
+        let sel_sort: SortId = p.parse_sort(mut arena, depth + 1u32)?
+        let _ = p.expect_rparen()?
+        arena.scratch_selectors.push(SelectorDec { symbol: sel_sym, sort: sel_sort })
+    }
+    let selectors: Range = commit_selectors(mut arena, mark)
+    ConstructorDec { symbol: sym, selectors: selectors }
+}
+
+/// Parse `<datatype_dec> ::= ( <constructor_dec>+ ) | ( par ( <symbol>+ ) ( <constructor_dec>+ ) )`.
+priv fn Parser.parse_datatype_dec(
+    mut p: Parser,
+    mut arena: AstArena,
+    depth: u32,
+) -> DatatypeDec fails { ParseError } {
+    let open: Token = p.expect_lparen()?
+    let pk: Token = p.peek()?
+    if pk.kind == .KwPar {
+        let _ = p.next()?
+        let par_lp: Token = p.expect_lparen()?
+        let mark_syms: u64 = arena.scratch_symbols.len()
+        loop {
+            let spk: Token = p.peek()?
+            if spk.kind == .RParen {
+                let _ = p.next()?
+                break
+            }
+            let psym: TextRef = p.expect_symbol()?
+            arena.scratch_symbols.push(psym)
+        }
+        if arena.scratch_symbols.len() == mark_syms {
+            fail ParseError.new(.ExpectedNonEmptyList, par_lp.span)
+        }
+        let params: Range = commit_symbols(mut arena, mark_syms)
+
+        let ctor_lp: Token = p.expect_lparen()?
+        let mark_ctors: u64 = arena.scratch_constructors.len()
+        loop {
+            let cpk: Token = p.peek()?
+            if cpk.kind == .RParen {
+                let _ = p.next()?
+                break
+            }
+            let ctor: ConstructorDec = p.parse_constructor_dec(mut arena, depth + 1u32)?
+            arena.scratch_constructors.push(ctor)
+        }
+        if arena.scratch_constructors.len() == mark_ctors {
+            fail ParseError.new(.ExpectedNonEmptyList, ctor_lp.span)
+        }
+        let constructors: Range = commit_constructors(mut arena, mark_ctors)
+        let _ = p.expect_rparen()?
+        DatatypeDec { params: params, constructors: constructors }
+    } else {
+        let mark_ctors: u64 = arena.scratch_constructors.len()
+        loop {
+            let cpk: Token = p.peek()?
+            if cpk.kind == .RParen {
+                let _ = p.next()?
+                break
+            }
+            let ctor: ConstructorDec = p.parse_constructor_dec(mut arena, depth + 1u32)?
+            arena.scratch_constructors.push(ctor)
+        }
+        if arena.scratch_constructors.len() == mark_ctors {
+            fail ParseError.new(.ExpectedNonEmptyList, open.span)
+        }
+        let constructors: Range = commit_constructors(mut arena, mark_ctors)
+        DatatypeDec { params: Range.empty(), constructors: constructors }
+    }
+}
+
+/// Parse `<function_dec> ::= <symbol> ( <sorted_var>* ) <sort>`.
+priv fn Parser.parse_function_dec(
+    mut p: Parser,
+    mut arena: AstArena,
+    depth: u32,
+) -> FunctionDec fails { ParseError } {
+    let name: TextRef = p.expect_symbol()?
+    let params: Range = p.parse_sorted_vars(mut arena, false, depth)?
+    let result: SortId = p.parse_sort(mut arena, depth + 1u32)?
+    FunctionDec { name: name, params: params, result: result }
+}
+
+/// Parse a single SMT-LIB 2.6 command, or return `.None` cleanly at EOF.
+priv fn Parser.parse_next_command(
+    mut p: Parser,
+    mut arena: AstArena,
+) -> Option<Command> fails { ParseError } {
+    let first: Token = p.next()?
+    if first.kind == .Eof {
+        return .None
+    }
+    if first.kind != .LParen {
+        fail ParseError.new(.ExpectedLParen, first.span)
+    }
+
+    let cmd_tok: Token = p.next()?
+    let cmd: Command = match cmd_tok.kind {
+        .CmdAssert => {
+            let t: TermId = p.parse_term(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .Assert { term: t }
+        },
+        .CmdCheckSat => {
+            let _ = p.expect_rparen()?
+            .CheckSat
+        },
+        .CmdCheckSatAssuming => {
+            let _ = p.expect_lparen()?
+            let start: u32 = arena.prop_literals.len().to_u32()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                if pk.kind == .LParen {
+                    let _ = p.next()?
+                    let not_tok: Token = p.next()?
+                    let is_not: bool = (not_tok.kind == .Symbol || not_tok.kind == .QuotedSymbol)
+                        && (not_tok.val_end - not_tok.val_start) == 3u32
+                        && bytes_eq(p.lx.source(), not_tok.val_start.to_u64(), "not")
+                    if !is_not {
+                        if not_tok.kind == .Eof {
+                            fail ParseError.new(.UnexpectedEof, not_tok.span)
+                        }
+                        fail ParseError.new(.ExpectedNot, not_tok.span)
+                    }
+                    let sym: TextRef = p.expect_symbol()?
+                    let _ = p.expect_rparen()?
+                    arena.prop_literals.push(PropLiteral { symbol: sym, positive: false })
+                } else {
+                    let sym: TextRef = p.expect_symbol()?
+                    arena.prop_literals.push(PropLiteral { symbol: sym, positive: true })
+                }
+            }
+            let len: u32 = arena.prop_literals.len().to_u32() - start
+            let _ = p.expect_rparen()?
+            .CheckSatAssuming { literals: Range { start: start, len: len } }
+        },
+        .CmdDeclareConst => {
+            let sym: TextRef = p.expect_symbol()?
+            let sort: SortId = p.parse_sort(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DeclareConst { symbol: sym, sort: sort }
+        },
+        .CmdDeclareDatatype => {
+            let sym: TextRef = p.expect_symbol()?
+            let dt: DatatypeDec = p.parse_datatype_dec(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DeclareDatatype { symbol: sym, datatype: dt }
+        },
+        .CmdDeclareDatatypes => {
+            let sort_lp: Token = p.expect_lparen()?
+            let mark_dt: u64 = arena.scratch_dt_sorts.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let _ = p.expect_lparen()?
+                let s_sym: TextRef = p.expect_symbol()?
+                let arity: TextRef = p.expect_numeral()?
+                let _ = p.expect_rparen()?
+                arena.scratch_dt_sorts.push(s_sym)
+                arena.scratch_dt_arities.push(arity)
+            }
+            let dt_count: u64 = arena.scratch_dt_sorts.len() - mark_dt
+            if dt_count == 0u64 {
+                fail ParseError.new(.ExpectedNonEmptyList, sort_lp.span)
+            }
+            let dt_lp: Token = p.expect_lparen()?
+            let start: u32 = arena.datatype_entries.len().to_u32()
+            let k: u64 = 0u64
+            while k < dt_count {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    arena.scratch_dt_sorts.truncate(mark_dt)
+                    arena.scratch_dt_arities.truncate(mark_dt)
+                    fail ParseError.new(.ArityMismatch, pk.span)
+                }
+                let dec: DatatypeDec = p.parse_datatype_dec(mut arena, 0u32)?
+                arena.datatype_entries.push(DatatypeEntry {
+                    symbol: arena.scratch_dt_sorts[mark_dt + k],
+                    arity: arena.scratch_dt_arities[mark_dt + k],
+                    dec: dec,
+                })
+                k += 1u64
+            }
+            let after_pk: Token = p.peek()?
+            arena.scratch_dt_sorts.truncate(mark_dt)
+            arena.scratch_dt_arities.truncate(mark_dt)
+            if after_pk.kind != .RParen {
+                if after_pk.kind == .Eof {
+                    fail ParseError.new(.UnexpectedEof, after_pk.span)
+                }
+                fail ParseError.new(.ArityMismatch, dt_lp.span)
+            }
+            let _ = p.next()?
+            let _ = p.expect_rparen()?
+            .DeclareDatatypes { datatypes: Range { start: start, len: dt_count.to_u32() } }
+        },
+        .CmdDeclareFun => {
+            let sym: TextRef = p.expect_symbol()?
+            let _ = p.expect_lparen()?
+            let mark: u64 = arena.scratch_sorts.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let ps: SortId = p.parse_sort(mut arena, 0u32)?
+                arena.scratch_sorts.push(ps)
+            }
+            let params: Range = commit_sorts(mut arena, mark)
+            let result: SortId = p.parse_sort(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DeclareFun { symbol: sym, params: params, result: result }
+        },
+        .CmdDeclareSort => {
+            let sym: TextRef = p.expect_symbol()?
+            let arity: TextRef = p.expect_numeral()?
+            let _ = p.expect_rparen()?
+            .DeclareSort { symbol: sym, arity: arity }
+        },
+        .CmdDefineFun => {
+            let sig: FunctionDec = p.parse_function_dec(mut arena, 0u32)?
+            let body: TermId = p.parse_term(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DefineFun { sig: sig, body: body }
+        },
+        .CmdDefineFunRec => {
+            let sig: FunctionDec = p.parse_function_dec(mut arena, 0u32)?
+            let body: TermId = p.parse_term(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DefineFunRec { sig: sig, body: body }
+        },
+        .CmdDefineFunsRec => {
+            let sigs_lp: Token = p.expect_lparen()?
+            let mark_fn: u64 = arena.scratch_fn_decs.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let _ = p.expect_lparen()?
+                let sig: FunctionDec = p.parse_function_dec(mut arena, 0u32)?
+                let _ = p.expect_rparen()?
+                arena.scratch_fn_decs.push(sig)
+            }
+            let fn_count: u64 = arena.scratch_fn_decs.len() - mark_fn
+            if fn_count == 0u64 {
+                fail ParseError.new(.ExpectedNonEmptyList, sigs_lp.span)
+            }
+            let bodies_lp: Token = p.expect_lparen()?
+            let start: u32 = arena.function_defs.len().to_u32()
+            let k: u64 = 0u64
+            while k < fn_count {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    arena.scratch_fn_decs.truncate(mark_fn)
+                    fail ParseError.new(.ArityMismatch, pk.span)
+                }
+                let body: TermId = p.parse_term(mut arena, 0u32)?
+                arena.function_defs.push(FunctionDef {
+                    sig: arena.scratch_fn_decs[mark_fn + k],
+                    body: body,
+                })
+                k += 1u64
+            }
+            let after_pk: Token = p.peek()?
+            arena.scratch_fn_decs.truncate(mark_fn)
+            if after_pk.kind != .RParen {
+                if after_pk.kind == .Eof {
+                    fail ParseError.new(.UnexpectedEof, after_pk.span)
+                }
+                fail ParseError.new(.ArityMismatch, bodies_lp.span)
+            }
+            let _ = p.next()?
+            let _ = p.expect_rparen()?
+            .DefineFunsRec { defs: Range { start: start, len: fn_count.to_u32() } }
+        },
+        .CmdDefineSort => {
+            let sym: TextRef = p.expect_symbol()?
+            let _ = p.expect_lparen()?
+            let mark: u64 = arena.scratch_symbols.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let psym: TextRef = p.expect_symbol()?
+                arena.scratch_symbols.push(psym)
+            }
+            let params: Range = commit_symbols(mut arena, mark)
+            let sort: SortId = p.parse_sort(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .DefineSort { symbol: sym, params: params, sort: sort }
+        },
+        .CmdEcho => {
+            let msg: TextRef = p.expect_string(mut arena)?
+            let _ = p.expect_rparen()?
+            .Echo { message: msg }
+        },
+        .CmdExit => {
+            let _ = p.expect_rparen()?
+            .Exit
+        },
+        .CmdGetAssertions => {
+            let _ = p.expect_rparen()?
+            .GetAssertions
+        },
+        .CmdGetAssignment => {
+            let _ = p.expect_rparen()?
+            .GetAssignment
+        },
+        .CmdGetInfo => {
+            let flag: TextRef = p.expect_keyword()?
+            let _ = p.expect_rparen()?
+            .GetInfo { flag: flag }
+        },
+        .CmdGetModel => {
+            let _ = p.expect_rparen()?
+            .GetModel
+        },
+        .CmdGetOption => {
+            let kw: TextRef = p.expect_keyword()?
+            let _ = p.expect_rparen()?
+            .GetOption { keyword: kw }
+        },
+        .CmdGetProof => {
+            let _ = p.expect_rparen()?
+            .GetProof
+        },
+        .CmdGetUnsatAssumptions => {
+            let _ = p.expect_rparen()?
+            .GetUnsatAssumptions
+        },
+        .CmdGetUnsatCore => {
+            let _ = p.expect_rparen()?
+            .GetUnsatCore
+        },
+        .CmdGetValue => {
+            let lp: Token = p.expect_lparen()?
+            let mark: u64 = arena.scratch_terms.len()
+            loop {
+                let pk: Token = p.peek()?
+                if pk.kind == .RParen {
+                    let _ = p.next()?
+                    break
+                }
+                let t: TermId = p.parse_term(mut arena, 0u32)?
+                arena.scratch_terms.push(t)
+            }
+            if arena.scratch_terms.len() == mark {
+                fail ParseError.new(.ExpectedNonEmptyList, lp.span)
+            }
+            let terms: Range = commit_terms(mut arena, mark)
+            let _ = p.expect_rparen()?
+            .GetValue { terms: terms }
+        },
+        .CmdPop => {
+            let lvl: TextRef = p.expect_numeral()?
+            let _ = p.expect_rparen()?
+            .Pop { level: lvl }
+        },
+        .CmdPush => {
+            let lvl: TextRef = p.expect_numeral()?
+            let _ = p.expect_rparen()?
+            .Push { level: lvl }
+        },
+        .CmdReset => {
+            let _ = p.expect_rparen()?
+            .Reset
+        },
+        .CmdResetAssertions => {
+            let _ = p.expect_rparen()?
+            .ResetAssertions
+        },
+        .CmdSetInfo => {
+            let kw: TextRef = p.expect_keyword()?
+            let val: AttributeValue = p.parse_attribute_value(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .SetInfo { keyword: kw, value: val }
+        },
+        .CmdSetLogic => {
+            let sym: TextRef = p.expect_symbol()?
+            let _ = p.expect_rparen()?
+            .SetLogic { symbol: sym }
+        },
+        .CmdSetOption => {
+            let kw: TextRef = p.expect_keyword()?
+            let val: AttributeValue = p.parse_attribute_value(mut arena, 0u32)?
+            let _ = p.expect_rparen()?
+            .SetOption { keyword: kw, value: val }
+        },
+        .Eof => fail ParseError.new(.UnexpectedEof, cmd_tok.span),
+        _ => fail ParseError.new(.ExpectedCommand, cmd_tok.span),
+    }
+
+    let _ = arena.push_command(cmd)
+    .Some(cmd)
+}
+
+// ---------------------------------------------------------------------------
+// Public CommandStream & whole-script / single-item entry points
+// ---------------------------------------------------------------------------
+
+/// Streaming SMT-LIB 2.6 command reader over a `[u8]` slice.
+///
+/// Each call to [[CommandStream.next_into]] clears `arena` and parses the next
+/// complete command into it, reusing backing memory across the entire stream
+/// with zero heap allocations after warmup.
+pub struct CommandStream {
+    priv parser: Parser
+}
+
+/// Create a [[CommandStream]] over `src` with [[ParserConfig.default]].
+@inline
+pub fn CommandStream.new(src: [u8]) -> CommandStream from { src } {
+    CommandStream { parser: Parser.new(src, ParserConfig.default()) }
+}
+
+/// Create a [[CommandStream]] over `src` with custom [[ParserConfig]].
+@inline
+pub fn CommandStream.with_config(src: [u8], cfg: ParserConfig) -> CommandStream from { src } {
+    CommandStream { parser: Parser.new(src, cfg) }
+}
+
+/// Create a [[CommandStream]] over a UTF-8 `str`.
+@inline
+pub fn CommandStream.from_str(src: str) -> CommandStream from { src } {
+    CommandStream { parser: Parser.new(src, ParserConfig.default()) }
+}
+
+/// Current byte offset and 1-based `(line, col)` cursor position.
+@inline
+pub fn CommandStream.position(st: CommandStream) -> Position {
+    st.parser.lx.position()
+}
+
+/// Clear `arena`, parse the next SMT-LIB 2.6 command into it, and return `.Some(cmd)`,
+/// or `.None` cleanly at end of input.
+@inline
+pub fn CommandStream.next_into(
+    mut st: CommandStream,
+    mut arena: AstArena,
+) -> Option<Command> fails { ParseError } {
+    if st.parser.lx.source().len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    arena.clear()
+    st.parser.parse_next_command(mut arena)?
+}
+
+/// Parse an entire SMT-LIB 2.6 script from `src` into an existing [[AstArena]]
+/// (clears `arena` first, zero copy of `src`).
+pub fn parse_script_into(
+    src: [u8],
+    cfg: ParserConfig,
+    mut arena: AstArena,
+) -> u64 fails { ParseError } {
+    if src.len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    arena.clear()
+    let p: Parser = Parser.new(src, cfg)
+    loop {
+        match p.parse_next_command(mut arena)? {
+            .Some(_) => (),
+            .None => break,
+        }
+    }
+    arena.commands.len()
+}
+
+/// Parse an SMT-LIB 2.6 script from raw UTF-8 bytes into an owned [[Script]]
+/// with custom [[ParserConfig]].
+pub fn parse_script_with_config(src: [u8], cfg: ParserConfig) -> Script fails { ParseError } {
+    let arena: AstArena = AstArena.with_capacity(src.len() / 8u64 + 16u64)
+    let _ = parse_script_into(src, cfg, mut arena)?
+    let owned: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        owned.push(src[i])
+        i += 1u64
+    }
+    Script { source: owned, arena: arena }
+}
+
+/// Parse an SMT-LIB 2.6 script from raw UTF-8 bytes into an owned [[Script]].
+pub fn parse_script_bytes(src: [u8]) -> Script fails { ParseError } {
+    parse_script_with_config(src, ParserConfig.default())?
+}
+
+/// Parse an SMT-LIB 2.6 script from `str` into an owned [[Script]].
+pub fn parse_script(src: str) -> Script fails { ParseError } {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    let arena: AstArena = AstArena.with_capacity(bytes.len() / 8u64 + 16u64)
+    let _ = parse_script_into(bytes.view_of(), ParserConfig.default(), mut arena)?
+    Script { source: bytes, arena: arena }
+}
+
+/// Parse exactly one SMT-LIB 2.6 command from `src`, rejecting empty input or trailing tokens.
+pub fn parse_command(src: str) -> Script fails { ParseError } {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    if bytes.len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    let arena: AstArena = AstArena.with_capacity(32u64)
+    let p: Parser = Parser.new(bytes.view_of(), ParserConfig.default())
+    let first: Option<Command> = p.parse_next_command(mut arena)?
+    if first.is_none() {
+        fail ParseError.new(.UnexpectedEof, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    let trail: Token = p.next()?
+    if trail.kind != .Eof {
+        fail ParseError.new(.ExpectedEof, trail.span)
+    }
+    Script { source: bytes, arena: arena }
+}
+
+/// Parse a standalone SMT-LIB 2.6 term from `src`, rejecting trailing tokens.
+pub fn parse_term(src: str) -> ParsedTerm fails { ParseError } {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    if bytes.len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    let arena: AstArena = AstArena.with_capacity(32u64)
+    let p: Parser = Parser.new(bytes.view_of(), ParserConfig.default())
+    let root: TermId = p.parse_term(mut arena, 0u32)?
+    let trail: Token = p.next()?
+    if trail.kind != .Eof {
+        fail ParseError.new(.ExpectedEof, trail.span)
+    }
+    ParsedTerm { source: bytes, arena: arena, root: root }
+}
+
+/// Parse a standalone SMT-LIB 2.6 sort from `src`, rejecting trailing tokens.
+pub fn parse_sort(src: str) -> ParsedSort fails { ParseError } {
+    let bytes: Vec<u8> = std.bytes.of_str(src)
+    if bytes.len() > 0xFFFF_FFFFu64 {
+        fail ParseError.new(.InputTooLarge, Span { start: 0u32, end: 0u32, line: 1u32, col: 1u32 })
+    }
+    let arena: AstArena = AstArena.with_capacity(16u64)
+    let p: Parser = Parser.new(bytes.view_of(), ParserConfig.default())
+    let root: SortId = p.parse_sort(mut arena, 0u32)?
+    let trail: Token = p.next()?
+    if trail.kind != .Eof {
+        fail ParseError.new(.ExpectedEof, trail.span)
+    }
+    ParsedSort { source: bytes, arena: arena, root: root }
+}

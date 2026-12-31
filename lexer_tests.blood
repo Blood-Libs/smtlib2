@@ -1,0 +1,225 @@
+/// Exhaustive unit tests for the SMT-LIB 2.6 LUT lexer (`lexer.blood`).
+namespace smtlib2
+
+priv fn slice_eq_str(bytes: [u8], expected: str) -> bool {
+    if bytes.len() != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] != expected.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tok_payload(src: [u8], tok: Token) -> [u8] from { src } {
+    src[tok.val_start.to_u64()..tok.val_end.to_u64()]
+}
+
+test "lexer_lut_exhaustive_256" {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = i.to_u8()
+        let exp_ws: bool = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        let exp_dig: bool = b >= '0' && b <= '9'
+        let exp_bin: bool = b == '0' || b == '1'
+        let exp_hex: bool = exp_dig || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        let exp_sym_start: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || b == '~' || b == '!' || b == '@' || b == '$' || b == '%'
+            || b == '^' || b == '&' || b == '*' || b == '_' || b == '-'
+            || b == '+' || b == '=' || b == '<' || b == '>' || b == '.'
+            || b == '?' || b == '/'
+
+        assert is_ws_byte(b) == exp_ws
+        assert is_digit_byte(b) == exp_dig
+        assert is_bin_byte(b) == exp_bin
+        assert is_hex_byte(b) == exp_hex
+        assert is_symbol_start_byte(b) == exp_sym_start
+        assert is_symbol_char_byte(b) == (exp_sym_start || exp_dig)
+
+        let nib: u8 = hex_nibble(b)
+        if b >= '0' && b <= '9' {
+            assert nib == b - '0'
+        } else if b >= 'A' && b <= 'F' {
+            assert nib == b - 'A' + 10u8
+        } else if b >= 'a' && b <= 'f' {
+            assert nib == b - 'a' + 10u8
+        } else {
+            assert nib == 0xFFu8
+        }
+        i += 1u64
+    }
+}
+
+test "lexer_whitespace_comments_and_positions" {
+    let raw: Vec<u8> = std.bytes.of_str("xx  ; comment 1\n\tasd ; eof comment")
+    let src: [u8] = raw.view_of()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 2u64
+    assert toks[0u64].kind == .Symbol
+    assert toks[0u64].span == Span { start: 0u32, end: 2u32, line: 1u32, col: 1u32 }
+    assert slice_eq_str(tok_payload(src, toks[0u64]), "xx")
+
+    assert toks[1u64].kind == .Symbol
+    assert toks[1u64].span == Span { start: 17u32, end: 20u32, line: 2u32, col: 2u32 }
+    assert slice_eq_str(tok_payload(src, toks[1u64]), "asd")
+}
+
+test "lexer_numerals_and_decimals" {
+    let raw: Vec<u8> = std.bytes.of_str("0 135 (0 59) 0.0 0.05 135.2 12.0030 999999999999999999999999999999")
+    let src: [u8] = raw.view_of()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 11u64
+    assert toks[0u64].kind == .Numeral && slice_eq_str(tok_payload(src, toks[0u64]), "0")
+    assert toks[1u64].kind == .Numeral && slice_eq_str(tok_payload(src, toks[1u64]), "135")
+    assert toks[2u64].kind == .LParen
+    assert toks[3u64].kind == .Numeral && slice_eq_str(tok_payload(src, toks[3u64]), "0")
+    assert toks[4u64].kind == .Numeral && slice_eq_str(tok_payload(src, toks[4u64]), "59")
+    assert toks[5u64].kind == .RParen
+    assert toks[6u64].kind == .Decimal && slice_eq_str(tok_payload(src, toks[6u64]), "0.0")
+    assert toks[7u64].kind == .Decimal && slice_eq_str(tok_payload(src, toks[7u64]), "0.05")
+    assert toks[8u64].kind == .Decimal && slice_eq_str(tok_payload(src, toks[8u64]), "135.2")
+    assert toks[9u64].kind == .Decimal && slice_eq_str(tok_payload(src, toks[9u64]), "12.0030")
+    assert toks[10u64].kind == .Numeral
+        && slice_eq_str(tok_payload(src, toks[10u64]), "999999999999999999999999999999")
+
+    let e1: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("0135").view_of())
+    assert e1 is .Err(err) && err.kind == .InvalidNumeral
+
+    let e2: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("135.").view_of())
+    assert e2 is .Err(err) && err.kind == .InvalidDecimal
+
+    let e3: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("00.5").view_of())
+    assert e3 is .Err(err) && err.kind == .InvalidNumeral
+}
+
+test "lexer_hex_and_binary" {
+    let raw: Vec<u8> = std.bytes.of_str("#b101 #b0 #x1Ae #xDEADBEEF09af")
+    let src: [u8] = raw.view_of()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 4u64
+    assert toks[0u64].kind == .Binary && slice_eq_str(tok_payload(src, toks[0u64]), "101")
+    assert toks[1u64].kind == .Binary && slice_eq_str(tok_payload(src, toks[1u64]), "0")
+    assert toks[2u64].kind == .Hexadecimal && slice_eq_str(tok_payload(src, toks[2u64]), "1Ae")
+    assert toks[3u64].kind == .Hexadecimal && slice_eq_str(tok_payload(src, toks[3u64]), "DEADBEEF09af")
+
+    let bad1: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("#").view_of())
+    assert bad1 is .Err(err) && err.kind == .InvalidHashLiteral
+    let bad2: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("#x").view_of())
+    assert bad2 is .Err(err) && err.kind == .InvalidHashLiteral
+    let bad3: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("#b").view_of())
+    assert bad3 is .Err(err) && err.kind == .InvalidHashLiteral
+    let bad4: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("#z10").view_of())
+    assert bad4 is .Err(err) && err.kind == .InvalidHashLiteral
+}
+
+test "lexer_strings_and_escapes" {
+    let raw: Vec<u8> = std.bytes.of_str("\"\" \"acv12\" \"acv\"\"12\" \"line1\nline2\" \"café\"")
+    let src: [u8] = raw.view_of()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 5u64
+    assert toks[0u64].kind == .StringLit && !toks[0u64].has_escapes && slice_eq_str(tok_payload(src, toks[0u64]), "")
+    assert toks[1u64].kind == .StringLit && !toks[1u64].has_escapes && slice_eq_str(tok_payload(src, toks[1u64]), "acv12")
+    assert toks[2u64].kind == .StringLit && toks[2u64].has_escapes && slice_eq_str(tok_payload(src, toks[2u64]), "acv\"\"12")
+    assert toks[3u64].kind == .StringLit && toks[3u64].span.line == 1u32
+    assert toks[4u64].kind == .StringLit && toks[4u64].span.line == 2u32
+
+    let arena: AstArena = AstArena.new()
+    let unesc: TextRef = arena.intern_unescaped_string(src, toks[2u64].val_start, toks[2u64].val_end)
+    assert arena.text_str(src, unesc) == "acv\"12"
+
+    let unterm: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("\"unterminated").view_of())
+    assert unterm is .Err(err) && err.kind == .UnterminatedString
+
+    let bad_utf8: [u8; 4] = ['"', 0xFFu8, 0xFEu8, '"']
+    let utf8_err: Result<Vec<Token>, ParseError> = try tokenize(bad_utf8)
+    assert utf8_err is .Err(err) && err.kind == .InvalidUtf8
+}
+
+test "lexer_symbols_quoted_symbols_and_keywords" {
+    let raw: Vec<u8> = std.bytes.of_str("A$@135 |135| |assert| || |multi\nline| :A$@135 :named")
+    let src: [u8] = raw.view_of()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks.len() == 7u64
+    assert toks[0u64].kind == .Symbol && slice_eq_str(tok_payload(src, toks[0u64]), "A$@135")
+    assert toks[1u64].kind == .QuotedSymbol && slice_eq_str(tok_payload(src, toks[1u64]), "135")
+    assert toks[2u64].kind == .QuotedSymbol && slice_eq_str(tok_payload(src, toks[2u64]), "assert")
+    assert toks[3u64].kind == .QuotedSymbol && slice_eq_str(tok_payload(src, toks[3u64]), "")
+    assert toks[4u64].kind == .QuotedSymbol && toks[4u64].span.line == 1u32
+    assert toks[5u64].kind == .Keyword && toks[5u64].span.line == 2u32 && slice_eq_str(tok_payload(src, toks[5u64]), "A$@135")
+    assert toks[6u64].kind == .Keyword && slice_eq_str(tok_payload(src, toks[6u64]), "named")
+
+    let e_bs: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("|bad\\sym|").view_of())
+    assert e_bs is .Err(err) && err.kind == .InvalidQuotedSymbol
+
+    let e_unterm: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("|open").view_of())
+    assert e_unterm is .Err(err) && err.kind == .UnterminatedQuotedSymbol
+
+    let e_kw: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str(": ").view_of())
+    assert e_kw is .Err(err) && err.kind == .InvalidKeyword
+
+    let e_byte: Result<Vec<Token>, ParseError> = try tokenize(std.bytes.of_str("xx \\").view_of())
+    assert e_byte is .Err(err) && err.kind == .UnexpectedByte && err.span.col == 4u32
+
+    let bad_q_utf8: [u8; 4] = ['|', 0xC0u8, 0xAFu8, '|']
+    let e_qutf8: Result<Vec<Token>, ParseError> = try tokenize(bad_q_utf8)
+    assert e_qutf8 is .Err(err) && err.kind == .InvalidUtf8
+}
+
+test "lexer_all_38_reserved_words" {
+    let input: str = "_ ! as let exists forall match par assert check-sat check-sat-assuming declare-const declare-datatype declare-datatypes declare-fun declare-sort define-fun define-fun-rec define-funs-rec define-sort echo exit get-assertions get-assignment get-info get-model get-option get-proof get-unsat-assumptions get-unsat-core get-value pop push reset reset-assertions set-info set-logic set-option"
+    let toks: Vec<Token> = tokenize(std.bytes.of_str(input).view_of())?
+    assert toks.len() == 38u64
+    assert toks[0u64].kind == .KwUnderscore
+    assert toks[1u64].kind == .KwExclam
+    assert toks[2u64].kind == .KwAs
+    assert toks[3u64].kind == .KwLet
+    assert toks[4u64].kind == .KwExists
+    assert toks[5u64].kind == .KwForall
+    assert toks[6u64].kind == .KwMatch
+    assert toks[7u64].kind == .KwPar
+    assert toks[8u64].kind == .CmdAssert
+    assert toks[9u64].kind == .CmdCheckSat
+    assert toks[10u64].kind == .CmdCheckSatAssuming
+    assert toks[11u64].kind == .CmdDeclareConst
+    assert toks[12u64].kind == .CmdDeclareDatatype
+    assert toks[13u64].kind == .CmdDeclareDatatypes
+    assert toks[14u64].kind == .CmdDeclareFun
+    assert toks[15u64].kind == .CmdDeclareSort
+    assert toks[16u64].kind == .CmdDefineFun
+    assert toks[17u64].kind == .CmdDefineFunRec
+    assert toks[18u64].kind == .CmdDefineFunsRec
+    assert toks[19u64].kind == .CmdDefineSort
+    assert toks[20u64].kind == .CmdEcho
+    assert toks[21u64].kind == .CmdExit
+    assert toks[22u64].kind == .CmdGetAssertions
+    assert toks[23u64].kind == .CmdGetAssignment
+    assert toks[24u64].kind == .CmdGetInfo
+    assert toks[25u64].kind == .CmdGetModel
+    assert toks[26u64].kind == .CmdGetOption
+    assert toks[27u64].kind == .CmdGetProof
+    assert toks[28u64].kind == .CmdGetUnsatAssumptions
+    assert toks[29u64].kind == .CmdGetUnsatCore
+    assert toks[30u64].kind == .CmdGetValue
+    assert toks[31u64].kind == .CmdPop
+    assert toks[32u64].kind == .CmdPush
+    assert toks[33u64].kind == .CmdReset
+    assert toks[34u64].kind == .CmdResetAssertions
+    assert toks[35u64].kind == .CmdSetInfo
+    assert toks[36u64].kind == .CmdSetLogic
+    assert toks[37u64].kind == .CmdSetOption
+
+    // Verify `is_valid_simple_symbol` rejects reserved words, empty, digit-start, spaces
+    assert !is_valid_simple_symbol(std.bytes.of_str("").view_of())
+    assert !is_valid_simple_symbol(std.bytes.of_str("123").view_of())
+    assert !is_valid_simple_symbol(std.bytes.of_str("let").view_of())
+    assert !is_valid_simple_symbol(std.bytes.of_str("assert").view_of())
+    assert !is_valid_simple_symbol(std.bytes.of_str("a b").view_of())
+    assert is_valid_simple_symbol(std.bytes.of_str("bvadd").view_of())
+    assert is_valid_simple_symbol(std.bytes.of_str("not").view_of())
+    assert is_valid_simple_symbol(std.bytes.of_str(r"T@$TypeValue").view_of())
+}

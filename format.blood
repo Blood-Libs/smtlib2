@@ -1,0 +1,669 @@
+/// Canonical SMT-LIB 2.6 round-trip formatter / printer.
+///
+/// Emits valid SMT-LIB 2.6 text with:
+/// - Automatic `|...|` quoting for symbols that are empty, start with a digit,
+///   contain non-simple-symbol bytes, or collide with any reserved/command word.
+/// - Proper `""` escaping inside `"..."` string literals.
+/// - Exact lexical preservation of numerals, decimals, `#x` hexadecimals, and `#b` binaries.
+/// - Standard SMT-LIB 2.6 syntax for all 30 commands (including `(define-fun-rec ...)`,
+///   `(define-funs-rec ((...) ...) (...))`, `(get-option :kw)`, and `(get-value (...))`).
+namespace smtlib2
+
+/// Write an SMT-LIB 2.6 symbol to `out`, quoting with `|...|` whenever required.
+pub fn format_symbol_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    if is_valid_simple_symbol(bytes) {
+        out.push_bytes(bytes)
+    } else {
+        out.push_byte('|')
+        out.push_bytes(bytes)
+        out.push_byte('|')
+    }
+}
+
+/// Write an SMT-LIB 2.6 string literal to `out`, escaping internal `"` as `""`.
+pub fn format_string_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Write a [[Constant]] to `out`.
+pub fn format_constant_into(
+    arena: AstArena,
+    src: [u8],
+    c: Constant,
+    mut out: std.bytes.Bytes,
+) {
+    let bytes: [u8] = arena.text_bytes(src, c.text)
+    match c.kind {
+        .Numeral | .Decimal => out.push_bytes(bytes),
+        .Hexadecimal => {
+            out.push_byte('#')
+            out.push_byte('x')
+            out.push_bytes(bytes)
+        },
+        .Binary => {
+            out.push_byte('#')
+            out.push_byte('b')
+            out.push_bytes(bytes)
+        },
+        .StringLit => format_string_into(bytes, mut out),
+    }
+}
+
+/// Write an [[Identifier]] to `out`.
+pub fn format_identifier_into(
+    arena: AstArena,
+    src: [u8],
+    id: IdentId,
+    mut out: std.bytes.Bytes,
+) {
+    match arena.identifiers[id.idx.to_u64()] {
+        .Simple { symbol } => format_symbol_into(arena.text_bytes(src, symbol), mut out),
+        .Indexed { symbol, indices } => {
+            out.push_str("(_ ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            let i: u64 = indices.start.to_u64()
+            let end: u64 = i + indices.len.to_u64()
+            while i < end {
+                out.push_byte(' ')
+                match arena.indices[i] {
+                    .Numeral(tr) => out.push_bytes(arena.text_bytes(src, tr)),
+                    .Symbol(tr) => format_symbol_into(arena.text_bytes(src, tr), mut out),
+                }
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Write a [[Sort]] to `out`.
+pub fn format_sort_into(
+    arena: AstArena,
+    src: [u8],
+    sid: SortId,
+    mut out: std.bytes.Bytes,
+) {
+    match arena.sorts[sid.idx.to_u64()] {
+        .Simple { ident } => format_identifier_into(arena, src, ident, mut out),
+        .Parameterized { ident, params } => {
+            out.push_byte('(')
+            format_identifier_into(arena, src, ident, mut out)
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                out.push_byte(' ')
+                format_sort_into(arena, src, arena.sort_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Write a [[QualIdentifier]] to `out`.
+pub fn format_qual_id_into(
+    arena: AstArena,
+    src: [u8],
+    qid: QualIdId,
+    mut out: std.bytes.Bytes,
+) {
+    match arena.qual_ids[qid.idx.to_u64()] {
+        .Simple { ident } => format_identifier_into(arena, src, ident, mut out),
+        .Sorted { ident, sort } => {
+            out.push_str("(as ")
+            format_identifier_into(arena, src, ident, mut out)
+            out.push_byte(' ')
+            format_sort_into(arena, src, sort, mut out)
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Write an [[SExpr]] to `out`.
+pub fn format_sexpr_into(
+    arena: AstArena,
+    src: [u8],
+    sx_id: SExprId,
+    mut out: std.bytes.Bytes,
+) {
+    match arena.sexprs[sx_id.idx.to_u64()] {
+        .Constant(c) => format_constant_into(arena, src, c, mut out),
+        .Symbol(tr) => format_symbol_into(arena.text_bytes(src, tr), mut out),
+        .Keyword(tr) => {
+            out.push_byte(':')
+            out.push_bytes(arena.text_bytes(src, tr))
+        },
+        .List(items) => {
+            out.push_byte('(')
+            let start: u64 = items.start.to_u64()
+            let end: u64 = start + items.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                format_sexpr_into(arena, src, arena.sexpr_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Write an [[AttributeValue]] to `out` (preceded by a space iff not `.None`).
+priv fn format_attr_value_with_space(
+    arena: AstArena,
+    src: [u8],
+    val: AttributeValue,
+    mut out: std.bytes.Bytes,
+) {
+    match val {
+        .None => (),
+        .Constant(c) => {
+            out.push_byte(' ')
+            format_constant_into(arena, src, c, mut out)
+        },
+        .Symbol(tr) => {
+            out.push_byte(' ')
+            format_symbol_into(arena.text_bytes(src, tr), mut out)
+        },
+        .SExprs(items) => {
+            out.push_str(" (")
+            let start: u64 = items.start.to_u64()
+            let end: u64 = start + items.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                format_sexpr_into(arena, src, arena.sexpr_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+priv fn format_sorted_vars_into(
+    arena: AstArena,
+    src: [u8],
+    vars: Range,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('(')
+    let start: u64 = vars.start.to_u64()
+    let end: u64 = start + vars.len.to_u64()
+    let i: u64 = start
+    while i < end {
+        if i > start {
+            out.push_byte(' ')
+        }
+        let sv: SortedVar = arena.sorted_vars[i]
+        out.push_byte('(')
+        format_symbol_into(arena.text_bytes(src, sv.symbol), mut out)
+        out.push_byte(' ')
+        format_sort_into(arena, src, sv.sort, mut out)
+        out.push_byte(')')
+        i += 1u64
+    }
+    out.push_byte(')')
+}
+
+/// Write a [[Term]] to `out`.
+pub fn format_term_into(
+    arena: AstArena,
+    src: [u8],
+    tid: TermId,
+    mut out: std.bytes.Bytes,
+) {
+    match arena.terms[tid.idx.to_u64()] {
+        .Constant(c) => format_constant_into(arena, src, c, mut out),
+        .QualId(qid) => format_qual_id_into(arena, src, qid, mut out),
+        .Application { qual_id, args } => {
+            out.push_byte('(')
+            format_qual_id_into(arena, src, qual_id, mut out)
+            let i: u64 = args.start.to_u64()
+            let end: u64 = i + args.len.to_u64()
+            while i < end {
+                out.push_byte(' ')
+                format_term_into(arena, src, arena.term_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+        .Let { bindings, body } => {
+            out.push_str("(let (")
+            let start: u64 = bindings.start.to_u64()
+            let end: u64 = start + bindings.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                let vb: VarBinding = arena.var_bindings[i]
+                out.push_byte('(')
+                format_symbol_into(arena.text_bytes(src, vb.symbol), mut out)
+                out.push_byte(' ')
+                format_term_into(arena, src, vb.term, mut out)
+                out.push_byte(')')
+                i += 1u64
+            }
+            out.push_str(") ")
+            format_term_into(arena, src, body, mut out)
+            out.push_byte(')')
+        },
+        .Forall { vars, body } => {
+            out.push_str("(forall ")
+            format_sorted_vars_into(arena, src, vars, mut out)
+            out.push_byte(' ')
+            format_term_into(arena, src, body, mut out)
+            out.push_byte(')')
+        },
+        .Exists { vars, body } => {
+            out.push_str("(exists ")
+            format_sorted_vars_into(arena, src, vars, mut out)
+            out.push_byte(' ')
+            format_term_into(arena, src, body, mut out)
+            out.push_byte(')')
+        },
+        .Match { scrutinee, cases } => {
+            out.push_str("(match ")
+            format_term_into(arena, src, scrutinee, mut out)
+            out.push_str(" (")
+            let start: u64 = cases.start.to_u64()
+            let end: u64 = start + cases.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                let mc: MatchCase = arena.match_cases[i]
+                out.push_byte('(')
+                if mc.pattern.len == 1u32 {
+                    format_symbol_into(
+                        arena.text_bytes(src, arena.symbol_lists[mc.pattern.start.to_u64()]),
+                        mut out,
+                    )
+                } else {
+                    out.push_byte('(')
+                    let ps: u64 = mc.pattern.start.to_u64()
+                    let pe: u64 = ps + mc.pattern.len.to_u64()
+                    let j: u64 = ps
+                    while j < pe {
+                        if j > ps {
+                            out.push_byte(' ')
+                        }
+                        format_symbol_into(arena.text_bytes(src, arena.symbol_lists[j]), mut out)
+                        j += 1u64
+                    }
+                    out.push_byte(')')
+                }
+                out.push_byte(' ')
+                format_term_into(arena, src, mc.term, mut out)
+                out.push_byte(')')
+                i += 1u64
+            }
+            out.push_str("))")
+        },
+        .Attributes { term, attrs } => {
+            out.push_str("(! ")
+            format_term_into(arena, src, term, mut out)
+            let i: u64 = attrs.start.to_u64()
+            let end: u64 = i + attrs.len.to_u64()
+            while i < end {
+                let at: Attribute = arena.attributes[i]
+                out.push_str(" :")
+                out.push_bytes(arena.text_bytes(src, at.keyword))
+                format_attr_value_with_space(arena, src, at.value, mut out)
+                i += 1u64
+            }
+            out.push_byte(')')
+        },
+    }
+}
+
+priv fn format_datatype_dec_into(
+    arena: AstArena,
+    src: [u8],
+    dec: DatatypeDec,
+    mut out: std.bytes.Bytes,
+) {
+    let has_par: bool = dec.params.len > 0u32
+    if has_par {
+        out.push_str("(par (")
+        let ps: u64 = dec.params.start.to_u64()
+        let pe: u64 = ps + dec.params.len.to_u64()
+        let i: u64 = ps
+        while i < pe {
+            if i > ps {
+                out.push_byte(' ')
+            }
+            format_symbol_into(arena.text_bytes(src, arena.symbol_lists[i]), mut out)
+            i += 1u64
+        }
+        out.push_str(") ")
+    }
+    out.push_byte('(')
+    let cs: u64 = dec.constructors.start.to_u64()
+    let ce: u64 = cs + dec.constructors.len.to_u64()
+    let ci: u64 = cs
+    while ci < ce {
+        if ci > cs {
+            out.push_byte(' ')
+        }
+        let ctor: ConstructorDec = arena.constructors[ci]
+        out.push_byte('(')
+        format_symbol_into(arena.text_bytes(src, ctor.symbol), mut out)
+        let si: u64 = ctor.selectors.start.to_u64()
+        let se: u64 = si + ctor.selectors.len.to_u64()
+        while si < se {
+            let sel: SelectorDec = arena.selectors[si]
+            out.push_str(" (")
+            format_symbol_into(arena.text_bytes(src, sel.symbol), mut out)
+            out.push_byte(' ')
+            format_sort_into(arena, src, sel.sort, mut out)
+            out.push_byte(')')
+            si += 1u64
+        }
+        out.push_byte(')')
+        ci += 1u64
+    }
+    out.push_byte(')')
+    if has_par {
+        out.push_byte(')')
+    }
+}
+
+priv fn format_function_dec_into(
+    arena: AstArena,
+    src: [u8],
+    sig: FunctionDec,
+    mut out: std.bytes.Bytes,
+) {
+    format_symbol_into(arena.text_bytes(src, sig.name), mut out)
+    out.push_byte(' ')
+    format_sorted_vars_into(arena, src, sig.params, mut out)
+    out.push_byte(' ')
+    format_sort_into(arena, src, sig.result, mut out)
+}
+
+/// Write one SMT-LIB 2.6 [[Command]] into `out`.
+pub fn format_arena_command_into(
+    arena: AstArena,
+    src: [u8],
+    cmd: Command,
+    mut out: std.bytes.Bytes,
+) {
+    match cmd {
+        .Assert { term } => {
+            out.push_str("(assert ")
+            format_term_into(arena, src, term, mut out)
+            out.push_byte(')')
+        },
+        .CheckSat => out.push_str("(check-sat)"),
+        .CheckSatAssuming { literals } => {
+            out.push_str("(check-sat-assuming (")
+            let start: u64 = literals.start.to_u64()
+            let end: u64 = start + literals.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                let lit: PropLiteral = arena.prop_literals[i]
+                if lit.positive {
+                    format_symbol_into(arena.text_bytes(src, lit.symbol), mut out)
+                } else {
+                    out.push_str("(not ")
+                    format_symbol_into(arena.text_bytes(src, lit.symbol), mut out)
+                    out.push_byte(')')
+                }
+                i += 1u64
+            }
+            out.push_str("))")
+        },
+        .DeclareConst { symbol, sort } => {
+            out.push_str("(declare-const ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_byte(' ')
+            format_sort_into(arena, src, sort, mut out)
+            out.push_byte(')')
+        },
+        .DeclareDatatype { symbol, datatype } => {
+            out.push_str("(declare-datatype ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_byte(' ')
+            format_datatype_dec_into(arena, src, datatype, mut out)
+            out.push_byte(')')
+        },
+        .DeclareDatatypes { datatypes } => {
+            out.push_str("(declare-datatypes (")
+            let start: u64 = datatypes.start.to_u64()
+            let end: u64 = start + datatypes.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                let entry: DatatypeEntry = arena.datatype_entries[i]
+                out.push_byte('(')
+                format_symbol_into(arena.text_bytes(src, entry.symbol), mut out)
+                out.push_byte(' ')
+                out.push_bytes(arena.text_bytes(src, entry.arity))
+                out.push_byte(')')
+                i += 1u64
+            }
+            out.push_str(") (")
+            let j: u64 = start
+            while j < end {
+                if j > start {
+                    out.push_byte(' ')
+                }
+                format_datatype_dec_into(arena, src, arena.datatype_entries[j].dec, mut out)
+                j += 1u64
+            }
+            out.push_str("))")
+        },
+        .DeclareFun { symbol, params, result } => {
+            out.push_str("(declare-fun ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_str(" (")
+            let start: u64 = params.start.to_u64()
+            let end: u64 = start + params.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                format_sort_into(arena, src, arena.sort_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_str(") ")
+            format_sort_into(arena, src, result, mut out)
+            out.push_byte(')')
+        },
+        .DeclareSort { symbol, arity } => {
+            out.push_str("(declare-sort ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_byte(' ')
+            out.push_bytes(arena.text_bytes(src, arity))
+            out.push_byte(')')
+        },
+        .DefineFun { sig, body } => {
+            out.push_str("(define-fun ")
+            format_function_dec_into(arena, src, sig, mut out)
+            out.push_byte(' ')
+            format_term_into(arena, src, body, mut out)
+            out.push_byte(')')
+        },
+        .DefineFunRec { sig, body } => {
+            out.push_str("(define-fun-rec ")
+            format_function_dec_into(arena, src, sig, mut out)
+            out.push_byte(' ')
+            format_term_into(arena, src, body, mut out)
+            out.push_byte(')')
+        },
+        .DefineFunsRec { defs } => {
+            out.push_str("(define-funs-rec (")
+            let start: u64 = defs.start.to_u64()
+            let end: u64 = start + defs.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                out.push_byte('(')
+                format_function_dec_into(arena, src, arena.function_defs[i].sig, mut out)
+                out.push_byte(')')
+                i += 1u64
+            }
+            out.push_str(") (")
+            let j: u64 = start
+            while j < end {
+                if j > start {
+                    out.push_byte(' ')
+                }
+                format_term_into(arena, src, arena.function_defs[j].body, mut out)
+                j += 1u64
+            }
+            out.push_str("))")
+        },
+        .DefineSort { symbol, params, sort } => {
+            out.push_str("(define-sort ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_str(" (")
+            let start: u64 = params.start.to_u64()
+            let end: u64 = start + params.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                format_symbol_into(arena.text_bytes(src, arena.symbol_lists[i]), mut out)
+                i += 1u64
+            }
+            out.push_str(") ")
+            format_sort_into(arena, src, sort, mut out)
+            out.push_byte(')')
+        },
+        .Echo { message } => {
+            out.push_str("(echo ")
+            format_string_into(arena.text_bytes(src, message), mut out)
+            out.push_byte(')')
+        },
+        .Exit => out.push_str("(exit)"),
+        .GetAssertions => out.push_str("(get-assertions)"),
+        .GetAssignment => out.push_str("(get-assignment)"),
+        .GetInfo { flag } => {
+            out.push_str("(get-info :")
+            out.push_bytes(arena.text_bytes(src, flag))
+            out.push_byte(')')
+        },
+        .GetModel => out.push_str("(get-model)"),
+        .GetOption { keyword } => {
+            out.push_str("(get-option :")
+            out.push_bytes(arena.text_bytes(src, keyword))
+            out.push_byte(')')
+        },
+        .GetProof => out.push_str("(get-proof)"),
+        .GetUnsatAssumptions => out.push_str("(get-unsat-assumptions)"),
+        .GetUnsatCore => out.push_str("(get-unsat-core)"),
+        .GetValue { terms } => {
+            out.push_str("(get-value (")
+            let start: u64 = terms.start.to_u64()
+            let end: u64 = start + terms.len.to_u64()
+            let i: u64 = start
+            while i < end {
+                if i > start {
+                    out.push_byte(' ')
+                }
+                format_term_into(arena, src, arena.term_lists[i], mut out)
+                i += 1u64
+            }
+            out.push_str("))")
+        },
+        .Pop { level } => {
+            out.push_str("(pop ")
+            out.push_bytes(arena.text_bytes(src, level))
+            out.push_byte(')')
+        },
+        .Push { level } => {
+            out.push_str("(push ")
+            out.push_bytes(arena.text_bytes(src, level))
+            out.push_byte(')')
+        },
+        .Reset => out.push_str("(reset)"),
+        .ResetAssertions => out.push_str("(reset-assertions)"),
+        .SetInfo { keyword, value } => {
+            out.push_str("(set-info :")
+            out.push_bytes(arena.text_bytes(src, keyword))
+            format_attr_value_with_space(arena, src, value, mut out)
+            out.push_byte(')')
+        },
+        .SetLogic { symbol } => {
+            out.push_str("(set-logic ")
+            format_symbol_into(arena.text_bytes(src, symbol), mut out)
+            out.push_byte(')')
+        },
+        .SetOption { keyword, value } => {
+            out.push_str("(set-option :")
+            out.push_bytes(arena.text_bytes(src, keyword))
+            format_attr_value_with_space(arena, src, value, mut out)
+            out.push_byte(')')
+        },
+    }
+}
+
+/// Format all commands in `arena` (one per line) into `out`.
+pub fn format_arena_into(arena: AstArena, src: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n: u64 = arena.commands.len()
+    while i < n {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        format_arena_command_into(arena, src, arena.commands[i], mut out)
+        i += 1u64
+    }
+}
+
+/// Format an entire parsed [[Script]] into canonical SMT-LIB 2.6 text (one command per line).
+pub fn format_script(s: Script) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.source.len() + 32u64)
+    format_arena_into(s.arena, s.source.view_of(), mut out)
+    out.to_str() ?? ""
+}
+
+/// Format a single command at index `cmd_idx` in `s`.
+pub fn format_command(s: Script, cmd_idx: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    format_arena_command_into(s.arena, s.source.view_of(), s.arena.commands[cmd_idx], mut out)
+    out.to_str() ?? ""
+}
+
+/// Format a standalone [[ParsedTerm]] into canonical SMT-LIB 2.6 text.
+pub fn format_parsed_term(pt: ParsedTerm) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pt.source.len() + 16u64)
+    format_term_into(pt.arena, pt.source.view_of(), pt.root, mut out)
+    out.to_str() ?? ""
+}
+
+/// Format a standalone [[ParsedSort]] into canonical SMT-LIB 2.6 text.
+pub fn format_parsed_sort(ps: ParsedSort) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ps.source.len() + 16u64)
+    format_sort_into(ps.arena, ps.source.view_of(), ps.root, mut out)
+    out.to_str() ?? ""
+}

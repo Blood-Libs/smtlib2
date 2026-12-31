@@ -1,0 +1,418 @@
+/// Comprehensive unit, round-trip, streaming, zero-alloc budget, and error tests
+/// covering all 30 SMT-LIB 2.6 commands, all term/sort forms, visitor stats, and formatter.
+namespace smtlib2
+
+priv fn assert_roundtrip(src: str) fails { ParseError } {
+    let s1: Script = parse_script(src)?
+    let out1: str = format_script(s1)
+    let s2: Script = parse_script(out1)?
+    let out2: str = format_script(s2)
+    assert out1 == out2
+    assert s1.len() == s2.len()
+    assert collect_script_stats(s1) == collect_script_stats(s2)
+}
+
+test "parse_and_roundtrip_all_30_commands" {
+    let script_txt: str = """
+(set-logic ALL)
+(set-info :smt-lib-version 2.6)
+(set-info :status sat)
+(set-info :source "Verus ""check"" suite")
+(set-info :custom (a 1 :k (b #x1f #b101)))
+(set-info :flag-only)
+(set-option :produce-models true)
+(set-option :produce-unsat-cores true)
+(declare-sort MySort 1)
+(define-sort Pair (X Y) (Array X Y))
+(declare-datatype Color ((Red) (Green) (Blue)))
+(declare-datatypes ((List 1) (Box 0)) ((par (T) ((Nil) (Cons (head T) (tail (List T))))) ((MkBox (val Int)))))
+(declare-const x Int)
+(declare-fun f (Int Bool) (_ BitVec 32))
+(define-fun add1 ((a Int)) Int (+ a 1))
+(define-fun-rec fact ((n Int)) Int (ite (<= n 1) 1 (* n (fact (- n 1)))))
+(define-funs-rec ((even ((n Int)) Bool) (odd ((n Int)) Bool)) ((ite (= n 0) true (odd (- n 1))) (ite (= n 0) false (even (- n 1)))))
+(push 1)
+(assert (= (add1 x) 42))
+(check-sat)
+(check-sat-assuming (p1 (not p2) p3))
+(get-assertions)
+(get-assignment)
+(get-info :all-statistics)
+(get-model)
+(get-option :produce-models)
+(get-proof)
+(get-unsat-assumptions)
+(get-unsat-core)
+(get-value (x (add1 x)))
+(echo "Hello ""SMT-LIB"" 2.6!")
+(pop 1)
+(reset-assertions)
+(reset)
+(exit)
+"""
+
+    let s: Script = parse_script(script_txt)?
+    assert s.len() == 35u64
+    assert format_command(s, 0u64) == "(set-logic ALL)"
+    assert format_command(s, 5u64) == "(set-info :flag-only)"
+    assert format_command(s, 10u64) == "(declare-datatype Color ((Red) (Green) (Blue)))"
+    assert format_command(s, 15u64) == "(define-fun-rec fact ((n Int)) Int (ite (<= n 1) 1 (* n (fact (- n 1)))))"
+    assert format_command(s, 16u64) == "(define-funs-rec ((even ((n Int)) Bool) (odd ((n Int)) Bool)) ((ite (= n 0) true (odd (- n 1))) (ite (= n 0) false (even (- n 1)))))"
+    assert format_command(s, 20u64) == "(check-sat-assuming (p1 (not p2) p3))"
+    assert format_command(s, 25u64) == "(get-option :produce-models)"
+    assert format_command(s, 29u64) == "(get-value (x (add1 x)))"
+    assert format_command(s, 30u64) == "(echo \"Hello \"\"SMT-LIB\"\" 2.6!\")"
+    assert format_command(s, 34u64) == "(exit)"
+    assert_roundtrip(script_txt)?
+}
+
+test "parse_empty_and_comment_only_scripts" {
+    let s1: Script = parse_script("")?
+    assert s1.is_empty()
+    assert format_script(s1) == ""
+
+    let s2: Script = parse_script("   \n; header comment\n\t; another comment")?
+    assert s2.is_empty()
+    assert collect_script_stats(s2) == ScriptStats.empty()
+}
+
+test "parse_qf_lia_lra_and_exact_decimals" {
+    let src: str = """
+(set-logic QF_LRA)
+(declare-const r Real)
+(assert (and (>= r 0.05) (<= r 12.0030) (= (+ r 0.001) 135.2)))
+(check-sat)
+"""
+    let s: Script = parse_script(src)?
+    assert format_command(s, 2u64) == "(assert (and (>= r 0.05) (<= r 12.0030) (= (+ r 0.001) 135.2)))"
+    assert_roundtrip(src)?
+}
+
+test "parse_qf_bv_indexed_and_hex_bin_literals" {
+    let src: str = """
+(set-logic QF_BV)
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 8))
+(assert (= ((_ extract 7 0) (bvadd a #xDEADBEEF)) (bvand b #b10110011)))
+(assert (= ((_ zero_extend 24) (_ bv255 8)) ((_ repeat 4) b)))
+(check-sat)
+"""
+    let s: Script = parse_script(src)?
+    assert s.len() == 6u64
+    assert format_command(s, 3u64)
+        == "(assert (= ((_ extract 7 0) (bvadd a #xDEADBEEF)) (bvand b #b10110011)))"
+    assert format_command(s, 4u64)
+        == "(assert (= ((_ zero_extend 24) (_ bv255 8)) ((_ repeat 4) b)))"
+    assert_roundtrip(src)?
+}
+
+test "parse_qf_abv_qualified_as_and_parameterized_indexed_sort" {
+    let src: str = """
+(set-logic QF_ABV)
+(declare-const mem (Array (_ BitVec 32) (_ BitVec 8)))
+(declare-const vec ((_ FixedVec 4) Int))
+(assert (= mem (store ((as const (Array (_ BitVec 32) (_ BitVec 8))) #x00) #x00000004 #xFF)))
+(assert (= (as nil (List Int)) (as (_ empty 0) (List Int))))
+(check-sat)
+"""
+    let s: Script = parse_script(src)?
+    assert s.len() == 6u64
+    assert format_command(s, 2u64) == "(declare-const vec ((_ FixedVec 4) Int))"
+    assert format_command(s, 3u64)
+        == "(assert (= mem (store ((as const (Array (_ BitVec 32) (_ BitVec 8))) #x00) #x00000004 #xFF)))"
+    assert format_command(s, 4u64)
+        == "(assert (= (as nil (List Int)) (as (_ empty 0) (List Int))))"
+    assert_roundtrip(src)?
+}
+
+test "parse_indexed_identifier_with_symbol_indices" {
+    let src: str = "(assert ((_ is Cons) xs))\n(assert ((_ map or) a b))\n(declare-const u (_ Tagged alpha 2 beta))"
+    let s: Script = parse_script(src)?
+    assert s.len() == 3u64
+    assert format_command(s, 0u64) == "(assert ((_ is Cons) xs))"
+    assert format_command(s, 1u64) == "(assert ((_ map or) a b))"
+    assert format_command(s, 2u64) == "(declare-const u (_ Tagged alpha 2 beta))"
+    assert_roundtrip(src)?
+}
+
+test "parse_nested_let_and_shadowing" {
+    let src: str = "(assert (let ((x (f x 2)) (y (+ 1 3))) (let ((z (* x y))) (= z 3))))"
+    let s: Script = parse_script(src)?
+    assert format_command(s, 0u64) == src
+    let st: ScriptStats = collect_script_stats(s)
+    assert st.lets == 2u64
+    assert st.applications == 4u64
+    assert_roundtrip(src)?
+}
+
+test "parse_quantifiers_with_patterns_and_attributes" {
+    let src: str = """
+(set-logic AUFLIA)
+(assert (forall ((x Bool) (y Int)) ; comment inside forall
+ (! (=> x (exists ((z Int)) (= (f y z) 0))) :named ax_0 :pattern ((f y z)) :weight 3 :no-val)))
+(assert (! 3 :f 1 :g (a 3 :k "hi") :empty ()))
+"""
+    let s: Script = parse_script(src)?
+    assert s.len() == 3u64
+    assert format_command(s, 1u64)
+        == "(assert (forall ((x Bool) (y Int)) (! (=> x (exists ((z Int)) (= (f y z) 0))) :named ax_0 :pattern ((f y z)) :weight 3 :no-val)))"
+    assert format_command(s, 2u64)
+        == "(assert (! 3 :f 1 :g (a 3 :k \"hi\") :empty ()))"
+    let st: ScriptStats = collect_script_stats(s)
+    assert st.quantifiers == 2u64
+    assert st.attributes == 7u64
+    assert_roundtrip(src)?
+}
+
+test "parse_match_single_and_multi_symbol_patterns" {
+    let src: str = "(assert (match xs ((Nil 0) ((Cons h tl) (+ h (len tl))) ((Single) 1) (other 2))))"
+    let s: Script = parse_script(src)?
+    assert format_command(s, 0u64)
+        == "(assert (match xs ((Nil 0) ((Cons h tl) (+ h (len tl))) (Single 1) (other 2))))"
+    let st: ScriptStats = collect_script_stats(s)
+    assert st.matches == 1u64
+    assert_roundtrip(src)?
+}
+
+test "parse_polymorphic_and_mutually_recursive_datatypes" {
+    let src: str = """
+(declare-datatype Pair (par (X Y) ((mk-pair (first X) (second Y)))))
+(declare-datatypes ((Tree 1) (TreeList 1)) (
+    (par (T) ((Leaf (val T)) (Node (children (TreeList T)))))
+    (par (T) ((TNil) (TCons (hd (Tree T)) (tl (TreeList T)))))
+))
+"""
+    let s: Script = parse_script(src)?
+    assert s.len() == 2u64
+    assert format_command(s, 0u64)
+        == "(declare-datatype Pair (par (X Y) ((mk-pair (first X) (second Y)))))"
+    assert format_command(s, 1u64)
+        == "(declare-datatypes ((Tree 1) (TreeList 1)) ((par (T) ((Leaf (val T)) (Node (children (TreeList T))))) (par (T) ((TNil) (TCons (hd (Tree T)) (tl (TreeList T)))))))"
+    assert_roundtrip(src)?
+}
+
+test "parse_upstream_move_boogie_declare_datatypes" {
+    // Ported directly from facebookincubator/smt2utils smt2parser/src/parser.rs test_declare_datatypes_with_comment
+    let src: str = r"(declare-datatypes ((T@$TypeValue 0)(T@$TypeValueArray 0)) ((($BooleanType ) ($IntegerType ) ($AddressType ) ($StrType ) ($VectorType (|t#$VectorType| T@$TypeValue) ) ($StructType (|name#$StructType| T@$TypeName) (|ts#$StructType| T@$TypeValueArray) ) ($TypeType ) ($ErrorType ) ) (($TypeValueArray (|v#$TypeValueArray| |T@[Int]$TypeValue|) (|l#$TypeValueArray| Int) ) ) ))"
+    let s: Script = parse_script(src)?
+    assert s.len() == 1u64
+    assert s.command(0u64) is .DeclareDatatypes { datatypes } && datatypes.len == 2u32
+    assert_roundtrip(src)?
+}
+
+test "parse_quoted_reserved_words_and_special_symbols" {
+    let src: str = """
+(declare-const |let| Int)
+(declare-const |assert| Int)
+(declare-const |123| Int)
+(declare-const |has space| Int)
+(declare-const || Int)
+(assert (= (+ |let| |assert| |123|) (+ |has space| ||)))
+"""
+    let s: Script = parse_script(src)?
+    assert format_command(s, 0u64) == "(declare-const |let| Int)"
+    assert format_command(s, 1u64) == "(declare-const |assert| Int)"
+    assert format_command(s, 2u64) == "(declare-const |123| Int)"
+    assert format_command(s, 3u64) == "(declare-const |has space| Int)"
+    assert format_command(s, 4u64) == "(declare-const || Int)"
+    assert_roundtrip(src)?
+}
+
+test "parse_empty_check_sat_assuming_and_zero_arg_declare_fun" {
+    let src: str = """
+(declare-fun c () Int)
+(define-fun zero () Int 0)
+(define-sort Unit () Bool)
+(check-sat-assuming ())
+"""
+    let s: Script = parse_script(src)?
+    assert s.len() == 4u64
+    assert format_command(s, 0u64) == "(declare-fun c () Int)"
+    assert format_command(s, 1u64) == "(define-fun zero () Int 0)"
+    assert format_command(s, 2u64) == "(define-sort Unit () Bool)"
+    assert format_command(s, 3u64) == "(check-sat-assuming ())"
+    assert_roundtrip(src)?
+}
+
+test "standalone_parse_command_term_sort" {
+    let cmd: Script = parse_command("  ; leading\n (echo \"hello\") ; trailing\n")?
+    assert cmd.len() == 1u64
+    assert format_script(cmd) == "(echo \"hello\")"
+
+    let pt: ParsedTerm = parse_term("(let ((a (_ bv7 4))) (bvadd a #x1))")?
+    assert format_parsed_term(pt) == "(let ((a (_ bv7 4))) (bvadd a #x1))"
+
+    let ps: ParsedSort = parse_sort("(Array (_ BitVec 32) (List Int))")?
+    assert format_parsed_sort(ps) == "(Array (_ BitVec 32) (List Int))"
+
+    let e_cmd: Result<Script, ParseError> = try parse_command("(check-sat) (exit)")
+    assert e_cmd is .Err(err) && err.kind == .ExpectedEof
+
+    let e_empty: Result<Script, ParseError> = try parse_command("  ; only comment")
+    assert e_empty is .Err(err) && err.kind == .UnexpectedEof
+
+    let e_term: Result<ParsedTerm, ParseError> = try parse_term("(+ 1 2) 3")
+    assert e_term is .Err(err) && err.kind == .ExpectedEof
+
+    let e_sort: Result<ParsedSort, ParseError> = try parse_sort("Int Bool")
+    assert e_sort is .Err(err) && err.kind == .ExpectedEof
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_zero_alloc_pass(src: [u8], mut arena: AstArena) -> ScriptStats fails { ParseError } {
+    let st: CommandStream = CommandStream.new(src)
+    let stats: ScriptStats = ScriptStats.empty()
+    loop {
+        match st.next_into(mut arena)? {
+            .Some(cmd) => collect_command_stats(arena, cmd, mut stats),
+            .None => break,
+        }
+    }
+    stats
+}
+
+test "command_stream_reused_arena_zero_heap_allocs" {
+    let sample: Vec<u8> = std.bytes.of_str("""
+(set-logic QF_BV)
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(define-fun mix ((a (_ BitVec 32)) (b (_ BitVec 32))) (_ BitVec 32) (bvadd (bvxor a b) #x00000001))
+(assert (let ((z (mix x y))) (! (= ((_ extract 7 0) z) #b10101010) :named c0)))
+(check-sat)
+(exit)
+""")
+    let arena: AstArena = AstArena.with_capacity(256u64)
+    let stats: ScriptStats = stream_zero_alloc_pass(sample.view_of(), mut arena)?
+    assert stats.commands == 7u64
+    assert stats.asserts == 1u64
+    assert stats.lets == 1u64
+    assert stats.attributes == 1u64
+    assert stats.applications >= 5u64
+    assert stats.max_term_depth >= 4u32
+
+    let full: Script = parse_script_bytes(sample.view_of())?
+    assert collect_script_stats(full) == stats
+}
+
+test "visitor_validate_and_collect_declared_symbols" {
+    let src: str = """
+(declare-sort S 0)
+(define-sort Alias () S)
+(declare-const x Int)
+(declare-const x Int)
+(declare-fun g (Int) Bool)
+(declare-datatype Opt ((None) (Some (v Int))))
+(declare-datatypes ((A 0) (B 0)) (((MkA)) ((MkB))))
+(define-fun h ((a Int)) Int a)
+(define-fun-rec r ((a Int)) Int (r a))
+(define-funs-rec ((p ((a Int)) Bool) (q ((a Int)) Bool)) ((q a) (p a)))
+(assert (g x))
+"""
+    let s: Script = parse_script(src)?
+    let syms: Vec<str> = collect_declared_symbols(s)
+    assert syms.len() == 11u64
+    assert syms[0u64] == "S"
+    assert syms[1u64] == "Alias"
+    assert syms[2u64] == "x"
+    assert syms[3u64] == "g"
+    assert syms[4u64] == "Opt"
+    assert syms[5u64] == "A"
+    assert syms[6u64] == "B"
+    assert syms[7u64] == "h"
+    assert syms[8u64] == "r"
+    assert syms[9u64] == "p"
+    assert syms[10u64] == "q"
+
+    let st: ScriptStats = validate_script(std.bytes.of_str(src).view_of())?
+    assert st.commands == 11u64
+    assert st.asserts == 1u64
+}
+
+test "syntax_error_empty_nonempty_lists" {
+    assert (try parse_script("(assert (forall () (f x)))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (exists () (f x)))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (let () x))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (match x ()))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (match x ((() 1))))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (! x))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(assert (f))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(get-value ())")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(declare-const x (_ BitVec))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(declare-datatype Empty ())")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+    assert (try parse_script("(declare-datatype Empty (par () ((C))))")) is .Err(e) && e.kind == .ExpectedNonEmptyList
+}
+
+test "syntax_error_arity_mismatch_and_invalid_forms" {
+    assert (try parse_script("(declare-datatypes ((A 0) (B 0)) (((MkA))))")) is .Err(e) && e.kind == .ArityMismatch
+    assert (try parse_script("(declare-datatypes ((A 0)) (((MkA)) ((MkB))))")) is .Err(e) && e.kind == .ArityMismatch
+    assert (try parse_script("(define-funs-rec ((f ((x Int)) Int) (g ((x Int)) Int)) (x))")) is .Err(e) && e.kind == .ArityMismatch
+    assert (try parse_script("(define-funs-rec ((f ((x Int)) Int)) (x x))")) is .Err(e) && e.kind == .ArityMismatch
+    assert (try parse_script("(check-sat-assuming ((foo p)))")) is .Err(e) && e.kind == .ExpectedNot
+    assert (try parse_script("(bogus 1)")) is .Err(e) && e.kind == .ExpectedCommand
+    assert (try parse_script(")")) is .Err(e) && e.kind == .ExpectedLParen
+    assert (try parse_script("(assert (+ 1 2)")) is .Err(e) && e.kind == .UnexpectedEof
+    assert (try parse_script("(echo \"Hello world!\")(exit f)")) is .Err(e) && e.kind == .ExpectedRParen
+    let nul_case: [u8; 8] = ['(', 'e', 'x', 'i', 't', ' ', 0u8, ')']
+    assert (try parse_script_bytes(nul_case)) is .Err(e) && e.kind == .UnexpectedByte
+}
+
+test "max_depth_limit_guards_terms_sorts_and_sexprs" {
+    let term_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    term_buf.push_str("(assert ")
+    let i: u32 = 0u32
+    while i < 25u32 {
+        term_buf.push_str("(+ 1 ")
+        i += 1u32
+    }
+    term_buf.push_byte('0')
+    let j: u32 = 0u32
+    while j < 25u32 {
+        term_buf.push_byte(')')
+        j += 1u32
+    }
+    term_buf.push_byte(')')
+
+    let strict: ParserConfig = ParserConfig { max_depth: 16u32 }
+    let res_fail: Result<Script, ParseError> = try parse_script_with_config(term_buf.view_of(), strict)
+    assert res_fail is .Err(err) && err.kind == .MaxDepthExceeded
+
+    let loose: ParserConfig = ParserConfig { max_depth: 64u32 }
+    let ok_s: Script = parse_script_with_config(term_buf.view_of(), loose)?
+    assert ok_s.len() == 1u64
+
+    let sort_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    sort_buf.push_str("(declare-const a ")
+    let k: u32 = 0u32
+    while k < 20u32 {
+        sort_buf.push_str("(Array Int ")
+        k += 1u32
+    }
+    sort_buf.push_str("Bool")
+    let m: u32 = 0u32
+    while m < 20u32 {
+        sort_buf.push_byte(')')
+        m += 1u32
+    }
+    sort_buf.push_byte(')')
+    assert (try parse_script_with_config(sort_buf.view_of(), strict)) is .Err(err) && err.kind == .MaxDepthExceeded
+    let ok_sort: Script = parse_script_with_config(sort_buf.view_of(), loose)?
+    assert ok_sort.len() == 1u64
+
+    let sx_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    sx_buf.push_str("(set-info :k ")
+    let p: u32 = 0u32
+    while p < 20u32 {
+        sx_buf.push_byte('(')
+        p += 1u32
+    }
+    sx_buf.push_str("ok")
+    let q: u32 = 0u32
+    while q < 20u32 {
+        sx_buf.push_byte(')')
+        q += 1u32
+    }
+    sx_buf.push_byte(')')
+    assert (try parse_script_with_config(sx_buf.view_of(), strict)) is .Err(err) && err.kind == .MaxDepthExceeded
+    let ok_sx: Script = parse_script_with_config(sx_buf.view_of(), loose)?
+    assert ok_sx.len() == 1u64
+}
