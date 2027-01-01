@@ -1,8 +1,18 @@
 # `smtlib2` — Pure Blood SMT-LIB 2.6 Parser, Arena AST, Streaming Visitor & Formatter
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/smtlib2@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/smtlib2/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/smtlib2/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/smtlib2@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/smtlib2/](https://blood-libs.github.io/smtlib2/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 1.023 ms | 7.903 ms | **Blood 7.72× faster** |
+| WASM32 `Oz` gz | 21.0 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 216.5 KiB / 2168 KiB | 504.1 KiB / 3512 KiB | -57% ELF |
+| LLVM Tests | 29/29 passed (1.04s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 A complete, zero-dependency, pure Blood (`v0.0.26`) implementation of the **SMT-LIB 2.6**
 language specification (used by Z3, CVC5, Bitwuzla, Verus, Kani, Boogie, and Dafny):
