@@ -1,0 +1,27 @@
+# smtlib2 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) SMT-LIB 2.6 parser (all 30 commands), flat-arena AST with reusable CommandStream, validator & round-trip canonical formatter for Z3/CVC5/Bitwuzla
+
+- Version: v0.1.0
+- Package name: smtlib2
+- Install: `blood pkg add github:Blood-Libs/smtlib2@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/smtlib2
+- Docs: https://blood-libs.github.io/smtlib2/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.023 ms vs Rust 7.903 ms (7.72x Rust/Blood)
+- WASM32: Blood 1.172 ms (Rust N/A freestanding)
+- Native ELF: Blood 216.5 KiB vs Rust 504.1 KiB (-57%)
+- Peak RSS: Blood 2168 KiB vs Rust 3512 KiB (-38%)
+
+## Modules (6 source files, 4763 LOC, 38 pub fn)
+- `ast.blood` (579 LOC, 0 pub fn, 33 pub types)
+- `error.blood` (97 LOC, 0 pub fn, 4 pub types)
+- `format.blood` (669 LOC, 14 pub fn, 0 pub types)
+- `lexer.blood` (810 LOC, 10 pub fn, 11 pub types)
+- `parser.blood` (1321 LOC, 7 pub fn, 3 pub types)
+- `visitor.blood` (349 LOC, 7 pub fn, 1 pub types)
